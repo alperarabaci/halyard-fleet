@@ -46,7 +46,7 @@ from halyard.core.audit import (
 from halyard.core.events import RiskLevel, Role
 from halyard.core.gate import Gate
 from halyard.core.policy import Policy
-from halyard.core.questions import Choice, QuestionStore
+from halyard.core.questions import Asked, Choice, QuestionStore
 from halyard.core.redaction import Redactor
 from halyard.core.registry import SessionRegistry
 
@@ -237,27 +237,132 @@ class QuestionService:
         project_dir: str | None = None,
         role: Role | None = None,
         session_name: str | None = None,
+        multi_select: bool = False,
     ) -> QuestionOutcome:
         """Ask a person to choose, and answer. Never raises."""
+        where = {
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "cwd": cwd,
+            "project_dir": project_dir,
+            "role": role,
+            "session_name": session_name,
+        }
         try:
             return await self._ask(
-                session_id=session_id,
-                agent_id=agent_id,
+                **where,
                 question=question,
                 options=options,
                 header=header,
                 tool_use_id=tool_use_id,
-                cwd=cwd,
-                project_dir=project_dir,
-                role=role,
-                session_name=session_name,
+                multi_select=multi_select,
             )
         except Exception:
             # The outer net. Anything unhandled becomes "no answer", which is the
             # safe direction here: the terminal picker is still standing and gets
-            # the choice.
+            # the choice — and the phone is told it is waiting there.
             logger.exception("Question failed unexpectedly; falling back to the terminal")
+            await self._left_at_desk(
+                where, [question], "something went wrong here; Halyard's log says what"
+            )
             return QuestionOutcome(answer=None)
+
+    async def ask_several(
+        self,
+        *,
+        session_id: str,
+        agent_id: str,
+        questions: list[Asked],
+        tool_use_id: str | None = None,
+        cwd: str | None = None,
+        project_dir: str | None = None,
+        role: Role | None = None,
+        session_name: str | None = None,
+    ) -> dict[str, str] | None:
+        """Ask the questions of one call one after another, and answer them all
+        together — or none of them. Never raises.
+
+        Claude Code asks up to four at once and takes their answers in one
+        piece, keyed by each question's text: measured on 2.1.310, a hook
+        answering two in one `answers` object, one of them in words of its
+        own, was taken as the person's choice for both. So they go out in turn,
+        each card saying which of how many it is, under the deadline the first
+        one starts: the bridge waits on all of them in one request, and that
+        request may not outlast a single question's. The first left unanswered
+        sends the whole call back to the desk, since what it does with half of
+        them was never measured, and a picker that asks everything again is
+        the outcome already known to be safe.
+        """
+        where = {
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "cwd": cwd,
+            "project_dir": project_dir,
+            "role": role,
+            "session_name": session_name,
+        }
+        texts = [asked.question for asked in questions]
+        if len(set(texts)) != len(texts):
+            # The answers are keyed by the question's text: two the same would
+            # share one answer.
+            await self._left_at_desk(
+                where,
+                texts,
+                "two of its questions have the same text, so one answer would do for both",
+            )
+            return None
+        try:
+            until = self._store.deadline()
+            answers: dict[str, str] = {}
+            for part, asked in enumerate(questions, start=1):
+                outcome = await self._ask(
+                    **where,
+                    question=asked.question,
+                    options=asked.options,
+                    header=asked.header,
+                    tool_use_id=tool_use_id,
+                    part=part,
+                    parts=len(questions),
+                    until=until,
+                    multi_select=asked.multi_select,
+                )
+                if outcome.answer is None:
+                    return None
+                answers[asked.question] = outcome.answer
+            return answers
+        except Exception:
+            logger.exception("Questions failed unexpectedly; falling back to the terminal")
+            await self._left_at_desk(
+                where, texts, "something went wrong here; Halyard's log says what"
+            )
+            return None
+
+    async def _left_at_desk(self, where: dict, texts: list[str], why: str) -> None:
+        """Tell the phone that a question it was not asked is waiting at the desk.
+
+        For a question that reached Halyard and could not be put on a card. The
+        desk picker has it, and somebody away from the desk would otherwise not
+        know a session is waiting on them. Not for a paused gate, which is
+        somebody choosing the desk, nor a deadline, whose card says so already.
+        Best effort: a channel that cannot take this could not take the card
+        either.
+        """
+        tell = getattr(self._channel, "question_left_at_desk", None)
+        if tell is None:
+            return
+        try:
+            role = seat_of(where.get("role"), where.get("session_name"), self._seats)
+            await tell(
+                session_id=where.get("session_id"),
+                agent_id=where.get("agent_id"),
+                project=project_name(where.get("project_dir"), where.get("cwd"), self._project),
+                role=role,
+                session_name=where.get("session_name"),
+                questions=texts,
+                why=why,
+            )
+        except Exception:
+            logger.warning("Could not say a question was left at the desk", exc_info=True)
 
     async def _ask(
         self,
@@ -272,6 +377,10 @@ class QuestionService:
         project_dir: str | None,
         role: Role | None,
         session_name: str | None,
+        part: int | None = None,
+        parts: int | None = None,
+        until: datetime | None = None,
+        multi_select: bool = False,
     ) -> QuestionOutcome:
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
@@ -301,6 +410,10 @@ class QuestionService:
             tool_use_id=tool_use_id,
             role=role,
             session_name=session_name,
+            part=part,
+            parts=parts,
+            until=until,
+            multi_select=multi_select,
         )
 
         # Best effort, unlike the approval path. An approval that cannot be

@@ -50,6 +50,15 @@ own answer. The choice goes straight back into the session, and the picker at
 the desk never appears. Nobody answers in time, or Halyard is paused, and it
 falls back to that picker rather than deciding for you. Claude Code only for now.
 
+Several questions asked together arrive one at a time, each card saying which of
+how many it is (`1/2`, `2/2`), the next once the last is answered. The answers go
+back together after the last one; if the time runs out before that, all of them
+are asked again at the desk. A question that lets you pick more than one option
+shows a box beside each (☐ / ☑) and a **Done** button: tick what applies, then
+Done. A question Halyard receives but cannot put on a card — two in one call
+with the same text, or something breaking on the way — is still said on the
+phone, so you know a session is waiting at the desk.
+
 ## On the machine
 
 | On the machine | |

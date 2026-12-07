@@ -1209,6 +1209,8 @@ def test_an_answered_question_is_filled_into_the_tool_input() -> None:
     # The options the phone was offered were the ones the tool wrote.
     assert received[0]["options"][0]["label"] == "Red"
     assert received[0]["question"] == "Which is your favorite color?"
+    # A lone question keeps the shape every control plane takes.
+    assert "questions" not in received[0]
 
 
 def test_a_question_nobody_answered_defers_to_the_terminal() -> None:
@@ -1238,30 +1240,100 @@ def test_an_unanswered_question_through_the_wrapper_is_silence() -> None:
     assert result.stdout == ""
 
 
-def test_multiselect_is_left_to_the_terminal_without_asking() -> None:
+def test_a_question_taking_several_picks_goes_to_the_phone_saying_so() -> None:
     payload = json.loads(json.dumps(ASK_PAYLOAD))
     payload["tool_input"]["questions"][0]["multiSelect"] = True
 
+    with control_plane(body={"answer": "Red, Blue"}) as (url, received):
+        decision = decision_of(run(BRIDGE, payload, HALYARD_URL=url))
+
+    assert received[0]["multi_select"] is True
+    assert decision["updatedInput"]["answers"] == {"Which is your favorite color?": "Red, Blue"}
+
+
+def test_a_question_with_no_text_is_left_to_the_terminal_without_asking() -> None:
+    payload = json.loads(json.dumps(ASK_PAYLOAD))
+    payload["tool_input"]["questions"][0]["question"] = ""
+
     with control_plane(body={"answer": "Red"}) as (url, received):
         result = run(BRIDGE, payload, HALYARD_URL=url)
 
-    # Not something a row of single-choice buttons can honestly represent, so it
-    # never even reaches the phone.
+    # Nothing to key an answer by, and nothing to ask.
     assert result.returncode == 64
     assert received == []
 
 
-def test_more_than_one_question_is_left_to_the_terminal() -> None:
+def _with_a_second_question(**second) -> dict:
     payload = json.loads(json.dumps(ASK_PAYLOAD))
     payload["tool_input"]["questions"].append(
-        {"question": "And a shape?", "options": [{"label": "Round"}]}
+        {
+            "question": "And a shape?",
+            "header": "Shape",
+            "options": [{"label": "Round"}, {"label": "Square"}],
+            "multiSelect": False,
+            **second,
+        }
     )
+    return payload
 
-    with control_plane(body={"answer": "Red"}) as (url, received):
+
+def test_several_questions_go_to_the_phone_and_all_answers_come_back() -> None:
+    """Asked in one call, answered in one `answers` object keyed by each
+    question's text — measured on Claude Code 2.1.310, a typed answer too."""
+    answers = {"Which is your favorite color?": "Blue", "And a shape?": "a bit of both"}
+    with control_plane(body={"answers": answers}) as (url, received):
+        decision = decision_of(run(BRIDGE, _with_a_second_question(), HALYARD_URL=url))
+
+    assert decision["permissionDecision"] == "allow"
+    assert decision["updatedInput"]["answers"] == answers
+    # All of them in one request, in the order the tool wrote them.
+    assert [q["question"] for q in received[0]["questions"]] == [
+        "Which is your favorite color?",
+        "And a shape?",
+    ]
+    assert received[0]["questions"][1]["header"] == "Shape"
+    assert "question" not in received[0]
+
+
+def test_several_questions_with_one_left_unanswered_defer_to_the_terminal() -> None:
+    answers = {"Which is your favorite color?": "Blue"}
+    with control_plane(body={"answers": answers}) as (url, _):
+        result = run(BRIDGE, _with_a_second_question(), HALYARD_URL=url)
+
+    # Not half of them: the picker asks everything.
+    assert result.stdout == ""
+    assert result.returncode == 64
+
+
+def test_several_questions_nobody_answered_defer_to_the_terminal() -> None:
+    with control_plane(body={"answer": None, "answers": None}) as (url, _):
+        result = run(BRIDGE, _with_a_second_question(), HALYARD_URL=url)
+
+    assert result.stdout == ""
+    assert result.returncode == 64
+
+
+def test_a_question_taking_several_picks_among_several_goes_with_them() -> None:
+    answers = {"Which is your favorite color?": "Red", "And a shape?": "Round, Square"}
+    with control_plane(body={"answers": answers}) as (url, received):
+        decision = decision_of(
+            run(BRIDGE, _with_a_second_question(multiSelect=True), HALYARD_URL=url)
+        )
+
+    assert [q["multi_select"] for q in received[0]["questions"]] == [False, True]
+    assert decision["updatedInput"]["answers"] == answers
+
+
+def test_two_questions_with_the_same_text_go_to_the_control_plane_to_say_so() -> None:
+    """Their answers would share one key. The control plane tells the phone
+    and answers nothing, which leaves the call to the terminal."""
+    payload = _with_a_second_question(question="Which is your favorite color?")
+
+    with control_plane(body={"answer": None, "answers": None}) as (url, received):
         result = run(BRIDGE, payload, HALYARD_URL=url)
 
+    assert len(received[0]["questions"]) == 2
     assert result.returncode == 64
-    assert received == []
 
 
 def test_an_unreachable_control_plane_leaves_the_question_to_the_terminal() -> None:

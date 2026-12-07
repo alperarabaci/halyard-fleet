@@ -21,6 +21,7 @@ import inspect
 import io
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -1170,6 +1171,9 @@ class TelegramChannel:
         # Same shape otherwise — handle to (request, message id, chat).
         self._question_store = question_store
         self._open_questions: dict[str, tuple[QuestionRequest, int, str]] = {}
+        #: The options ticked so far on a question that takes several picks,
+        #: by its handle, until Done answers it.
+        self._picked: dict[str, set[int]] = {}
         #: Every card with buttons this channel sent, and how each one closes.
         #: See `CardDesk`. The maps above say what a button answers; this says
         #: whether its card is still open, and closes it. Written down in the
@@ -6901,6 +6905,9 @@ class TelegramChannel:
             return
 
         request, message_id, chat_id = entry
+        if request.multi_select:
+            await self._pick(request, message_id, chat_id, handle, nonce, index, user_id, query_id)
+            return
         if not 0 <= index < len(request.options):
             # A button that names an option the request does not have. Nothing
             # to answer with, and guessing would be the wrong kind of helpful.
@@ -6910,6 +6917,67 @@ class TelegramChannel:
         answer = request.options[index].label
         await self._resolve_question(
             request, message_id, chat_id, nonce, answer, f"tg:{user_id}", handle, query_id
+        )
+
+    async def _pick(
+        self,
+        request: QuestionRequest,
+        message_id: int,
+        chat_id: str,
+        handle: str,
+        nonce: str,
+        index: int,
+        user_id: str,
+        query_id: str,
+    ) -> None:
+        """A press on a question that takes several picks: an option ticks or
+        unticks itself, and Done answers with every option ticked, in the order
+        they were offered, joined by ", "."""
+        if not secrets.compare_digest(nonce, request.nonce):
+            await self._record(invalid_nonce(actor=f"tg:{user_id}", request_id=request.request_id))
+            await self._dismiss(query_id)
+            return
+        picked = self._picked.setdefault(handle, set())
+        if index == len(request.options):
+            if not picked:
+                await self._dismiss(query_id, "Tick at least one option first.")
+                return
+            answer = ", ".join(request.options[i].label for i in sorted(picked))
+            await self._resolve_question(
+                request, message_id, chat_id, nonce, answer, f"tg:{user_id}", handle, query_id
+            )
+            return
+        if not 0 <= index < len(request.options):
+            await self._dismiss(query_id)
+            return
+        picked ^= {index}
+        card = self._desk.find(chat_id, message_id)
+        keyboard = cards.question_keyboard(request, frozenset(picked))
+        if card is not None and keyboard is not None:
+            await self._desk.rebutton(card, keyboard)
+        await self._dismiss(query_id)
+
+    async def question_left_at_desk(
+        self,
+        *,
+        session_id: str,
+        agent_id: str,
+        project: str,
+        role: Role | None,
+        session_name: str | None,
+        questions: list[str],
+        why: str,
+    ) -> None:
+        """Say that a question which could not be put on a card is waiting at
+        the desk, in the chat its card would have gone to. See
+        `QuestionService._left_at_desk`."""
+        chat_id, thread_id = self._route(role, session_name, agent_id, session_id, project)
+        await self._say(
+            cards.render_question_left_at_desk(
+                project=project, role=role, questions=questions, why=why
+            ),
+            chat_id,
+            thread_id,
         )
 
     async def _answer_open_question_with_text(
@@ -6952,6 +7020,7 @@ class TelegramChannel:
         """Record an answer and settle the card, whichever way it arrived."""
         if self._question_store is None:
             return
+        self._picked.pop(handle, None)
         try:
             await self._question_store.answer(
                 request.request_id, nonce=nonce, answer=answer, decided_by=actor
@@ -7061,6 +7130,7 @@ class TelegramChannel:
             if r.expires_at is not None and now >= r.expires_at
         ]:
             del self._open_questions[handle]
+            self._picked.pop(handle, None)
 
     def _forget_expired(self) -> None:
         """Drop cards that can no longer be acted on.

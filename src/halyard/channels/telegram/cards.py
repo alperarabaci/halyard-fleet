@@ -18,7 +18,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from halyard.core.approvals import ApprovalRequest
-from halyard.core.events import RiskLevel
+from halyard.core.events import RiskLevel, Role
 from halyard.core.questions import QuestionRequest
 
 #: Telegram's hard limit on callback_data.
@@ -271,12 +271,29 @@ def parse_question_data(data: str) -> tuple[str, str, int] | None:
     return handle, nonce, int(raw_index)
 
 
+def _part(request: QuestionRequest) -> str:
+    """` · 2/3` for the second of three questions asked together, else nothing."""
+    if request.part is None or not request.parts or request.parts < 2:
+        return ""
+    return f" · {request.part}/{request.parts}"
+
+
+def _question_line(request: QuestionRequest) -> str:
+    """The question as a settled card repeats it, numbered when it was one of several."""
+    mark = _part(request).removeprefix(" · ")
+    return f"{mark} · {html.escape(request.question)}" if mark else html.escape(request.question)
+
+
 def render_question(request: QuestionRequest, *, now: datetime) -> str:
-    """The question card: what is being asked, and the options, each numbered."""
+    """The question card: what is being asked, and the options, each numbered.
+
+    One of several asked together says which of how many in its heading; the
+    next comes once this one is answered.
+    """
     header = request.header or "QUESTION"
     role = (request.role.value if request.role else "agent").upper()
     lines = [
-        f"<b>[{role} — {html.escape(header.upper())}]</b>",
+        f"<b>[{role} — {html.escape(header.upper())}{_part(request)}]</b>",
         "",
         f"Project: <code>{html.escape(request.project)}</code>",
         "",
@@ -286,11 +303,15 @@ def render_question(request: QuestionRequest, *, now: datetime) -> str:
     for index, option in enumerate(request.options, start=1):
         tail = f" — {html.escape(option.description)}" if option.description else ""
         lines.append(f"<b>{index}.</b> {html.escape(option.label)}{tail}")
+    if not request.options:
+        hint = "<i>Reply with your answer.</i>"
+    elif request.multi_select:
+        hint = "<i>Tick every option that applies, then Done — or reply with your own answer.</i>"
+    else:
+        hint = "<i>Tap an option, or reply with your own answer.</i>"
     lines += [
         "",
-        "<i>Tap an option, or reply with your own answer.</i>"
-        if request.options
-        else "<i>Reply with your answer.</i>",
+        hint,
         f"Expires in {format_remaining(request.expires_at, now)}"
         if request.expires_at is not None
         else "Open until it is answered, here or at the desk.",
@@ -320,12 +341,19 @@ def render_question_resolved(
     `queued` is an answer sent from here to an agent that carried on after
     asking — Codex's: it reaches the agent behind the turn already running,
     and the card says so rather than reading as though it had arrived.
+
+    One of several asked together that nobody answered says the desk asks all
+    of them again: their answers go back in one piece or not at all.
     """
     who = f" by {html.escape(by)}" if by else ""
+    if not why:
+        why = "nobody answered in time"
+        if request.parts and request.parts > 1:
+            why += f", so all {request.parts} questions are asked there"
     chosen = (
         f"✅ <b>{html.escape(answer)}</b>{who}"
         if answer is not None
-        else f"↩️ <i>Left to the terminal — {html.escape(why or 'nobody answered in time')}.</i>"
+        else f"↩️ <i>Left to the terminal — {html.escape(why)}.</i>"
     )
     return _fit(
         [
@@ -334,7 +362,7 @@ def render_question_resolved(
             "",
             f"Project: <code>{html.escape(request.project)}</code>",
             "",
-            html.escape(request.question),
+            _question_line(request),
         ]
     )
 
@@ -347,13 +375,37 @@ def render_question_set_aside(request: QuestionRequest) -> str:
             "",
             f"Project: <code>{html.escape(request.project)}</code>",
             "",
-            html.escape(request.question),
+            _question_line(request),
         ]
     )
 
 
-def question_keyboard(request: QuestionRequest) -> dict | None:
+def render_question_left_at_desk(
+    *, project: str, role: Role | None, questions: list[str], why: str
+) -> str:
+    """A question that reached Halyard and could not be put on a card: what it
+    asks, so somebody away from the desk knows a session is waiting there."""
+    who = (role.value if role else "agent").upper()
+    return _fit(
+        [
+            f"❓ <b>[{who}]</b> is waiting on a question at the desk — {html.escape(why)}.",
+            "",
+            f"Project: <code>{html.escape(project)}</code>",
+            "",
+            *(f"• {html.escape(question)}" for question in questions),
+        ]
+    )
+
+
+def question_keyboard(
+    request: QuestionRequest, picked: frozenset[int] = frozenset()
+) -> dict | None:
     """One button per option, each on its own row so a long label is not cut.
+
+    A question that takes several picks marks each option ☐ or ☑ — `picked`
+    holds those ticked so far — and ends in a Done button, which carries the
+    index one past the last option: a press on an option ticks it, Done
+    answers with everything ticked.
 
     `None` when nothing can be encoded, which sends the card out without
     buttons — a reply in words still answers it, so the question is not lost.
@@ -367,7 +419,14 @@ def question_keyboard(request: QuestionRequest) -> dict | None:
         # The button shows the label; if that is too long for a button, Telegram
         # trims the display only — the value it carries is the index, which is
         # exact regardless.
-        rows.append([{"text": option.label, "callback_data": data}])
+        text = option.label
+        if request.multi_select:
+            text = f"{'☑' if index in picked else '☐'} {text}"
+        rows.append([{"text": text, "callback_data": data}])
+    if rows and request.multi_select:
+        rows.append(
+            [{"text": "Done", "callback_data": question_data(request, len(request.options))}]
+        )
     return {"inline_keyboard": rows} if rows else None
 
 

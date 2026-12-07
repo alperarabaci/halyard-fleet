@@ -562,7 +562,7 @@ async def test_a_request_without_a_project_dir_keeps_the_configured_name(
 import json  # noqa: E402
 
 from halyard.core.gate import Gate  # noqa: E402
-from halyard.core.questions import Choice, QuestionStore  # noqa: E402
+from halyard.core.questions import Asked, Choice, QuestionStore  # noqa: E402
 from halyard.core.service import QuestionService  # noqa: E402
 
 
@@ -697,6 +697,159 @@ async def test_a_question_nobody_answers_comes_back_empty(tmp_path: Path) -> Non
     outcome = await ask_question(service)
 
     assert outcome.answer is None
+
+
+class TurnTakingChannel(QuestionChannel):
+    """Answers each question as it arrives, from a script; None leaves one be."""
+
+    def __init__(self, store: QuestionStore, answers: list[str | None]) -> None:
+        super().__init__(store)
+        self.sent: list = []
+        self.open_when_sent: list[int] = []
+        self._answers = list(answers)
+        self._answering: list[asyncio.Task] = []
+
+    async def send_question(self, request) -> str:
+        self.sent.append(request)
+        self.open_when_sent.append(len(await self._store.list_open()))
+        answer = self._answers.pop(0)
+        if answer is not None:
+            self._answering.append(
+                asyncio.create_task(
+                    self._store.answer(request.request_id, nonce=request.nonce, answer=answer)
+                )
+            )
+        return "sent"
+
+
+TWO_QUESTIONS = [
+    Asked("Which colour?", [Choice(label="Red"), Choice(label="Blue")], header="Colour"),
+    Asked(
+        "Which days?",
+        [Choice(label="Mon"), Choice(label="Wed"), Choice(label="Fri")],
+        header="Days",
+        multi_select=True,
+    ),
+]
+
+
+async def ask_both(service: QuestionService, questions=TWO_QUESTIONS):
+    return await service.ask_several(
+        session_id="session-1",
+        agent_id="claude-code",
+        questions=questions,
+        tool_use_id="toolu_ask",
+    )
+
+
+class TellingChannel(TurnTakingChannel):
+    """Also hears what was left at the desk without a card."""
+
+    def __init__(self, store: QuestionStore, answers: list[str | None]) -> None:
+        super().__init__(store, answers)
+        self.told: list[dict] = []
+
+    async def question_left_at_desk(self, **said) -> None:
+        self.told.append(said)
+
+
+class BrokenStore(QuestionStore):
+    async def create(self, **kwargs):
+        raise RuntimeError("store broke")
+
+
+async def test_several_questions_go_out_in_turn_and_come_back_together(tmp_path: Path) -> None:
+    store = QuestionStore(ttl=timedelta(minutes=5))
+    channel = TurnTakingChannel(store, ["Blue", "Mon, Fri"])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+
+    answers = await ask_both(service)
+
+    # Keyed by each question's text.
+    assert answers == {"Which colour?": "Blue", "Which days?": "Mon, Fri"}
+    assert [(r.part, r.parts) for r in channel.sent] == [(1, 2), (2, 2)]
+    # Each card knows whether it takes one pick or several.
+    assert [r.multi_select for r in channel.sent] == [False, True]
+    # The second went out only once the first was answered: one open at a time.
+    assert channel.open_when_sent == [1, 1]
+    # One deadline for the call, since the bridge waits on all of it at once.
+    assert channel.sent[0].expires_at == channel.sent[1].expires_at
+
+
+async def test_a_later_question_left_unanswered_sends_the_whole_call_to_the_desk(
+    tmp_path: Path,
+) -> None:
+    store = QuestionStore(ttl=timedelta(milliseconds=200))
+    channel = TurnTakingChannel(store, ["Blue", None])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+
+    answers = await ask_both(service)
+
+    # Not half of them: the desk picker asks everything again.
+    assert answers is None
+    assert len(channel.sent) == 2
+
+
+async def test_a_first_question_left_unanswered_asks_nothing_more(tmp_path: Path) -> None:
+    store = QuestionStore(ttl=timedelta(seconds=0))
+    channel = TurnTakingChannel(store, [None, "Small"])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+
+    answers = await ask_both(service)
+
+    assert answers is None
+    assert len(channel.sent) == 1
+
+
+async def test_questions_with_the_same_text_are_said_on_the_phone_and_left_at_the_desk(
+    tmp_path: Path,
+) -> None:
+    store = QuestionStore(ttl=timedelta(minutes=5))
+    channel = TellingChannel(store, ["Blue", "Red"])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+    twins = [TWO_QUESTIONS[0], TWO_QUESTIONS[0]]
+
+    answers = await ask_both(service, twins)
+
+    # One answer would do for both, so no card: the phone is told instead.
+    assert answers is None
+    assert channel.sent == []
+    [told] = channel.told
+    assert told["questions"] == ["Which colour?", "Which colour?"]
+    assert told["project"] == "alpha-engine"
+    assert "same text" in told["why"]
+
+
+async def test_a_question_that_breaks_here_is_said_on_the_phone(tmp_path: Path) -> None:
+    store = BrokenStore(ttl=timedelta(minutes=5))
+    channel = TellingChannel(store, [])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+
+    several = await ask_both(service)
+    one = await ask_question(service)
+
+    assert several is None
+    assert one.answer is None
+    assert [told["questions"] for told in channel.told] == [
+        ["Which colour?", "Which days?"],
+        ["Which color?"],
+    ]
+
+
+async def test_a_question_nobody_answered_in_time_is_not_said_twice(tmp_path: Path) -> None:
+    """Its card says it went back to the desk; that is enough."""
+    store = QuestionStore(ttl=timedelta(seconds=0))
+    channel = TellingChannel(store, [None])
+    service, _, sink = build_questions(tmp_path, channel=channel, store=store)
+    await sink.open()
+
+    assert await ask_both(service) is None
+    assert channel.told == []
 
 
 # --- the one grant: writes to a configured path ------------------------------

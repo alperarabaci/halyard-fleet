@@ -244,6 +244,33 @@ class CardDesk:
             card.html = text
             return True
 
+    async def rebutton(self, card: Card, keyboard: dict) -> bool:
+        """Change an open card's buttons and keep its text — the options of a
+        question ticked as somebody picks them. Whether it is still open.
+
+        Nothing is sent when the buttons are what the card has already.
+        """
+        where = (card.chat, card.message_id)
+        async with self._lock(where):
+            if self._cards.get(where) is not card:
+                return False
+            if keyboard == card.keyboard:
+                return True
+            try:
+                await self._api.edit_message_reply_markup(
+                    card.chat, card.message_id, reply_markup=keyboard
+                )
+            except Exception:
+                logger.debug(
+                    "Could not change the buttons of card %s in %s",
+                    card.message_id,
+                    card.chat,
+                    exc_info=True,
+                )
+                return True
+            card.keyboard = keyboard
+            return True
+
     def _lock(self, where: tuple[str, int]) -> asyncio.Lock:
         return self._editing.setdefault(where, asyncio.Lock())
 
