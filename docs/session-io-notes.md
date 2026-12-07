@@ -257,6 +257,29 @@ verbatim: no redaction, because a masked question text would no longer match its
 own key. The path fails **open**: an unanswered question emits nothing and the
 terminal picker takes it, the opposite of the gate's fail-closed denial.
 
+**Several questions in one call answer the same way.** Measured on Claude Code
+2.1.310, 2026-12-07, with the same kind of passive hook in a throwaway project:
+an interactive session asked two questions in one call, twice. The hook
+answered both in one `answers` object keyed by each question's text — the first
+time with option labels, the second with a typed sentence for one of them — and
+both times the session went on with exactly those answers and no picker:
+
+```json
+{"answers": {"Which colour?": "Blue", "Which size?": "Somewhere in between, tailored"}}
+```
+
+The tool result read them back word for word. `AskUserQuestion` is not offered
+in print mode (`-p`) at all, so this can only be measured in an interactive
+session.
+
+**A question that takes several picks is answered with the labels joined by
+", ".** Measured the same way the same day: one call asking a single-choice and
+a `multiSelect: true` question, answered `{"Which colour?": "Blue", "Which days?":
+"Monday, Friday"}`, came back as `"Which days?"="Monday, Friday"` and nothing
+was asked at the desk. It is also how the CLI itself folds a list of picks into
+one answer: its code joins an array of labels with `", "`. Not measured: what Claude Code does with answers to only some of the
+questions, which is why Halyard sends all of them or none.
+
 **Not yet measured, and worth stating:** that a *slow* hook is awaited without
 the picker appearing. The probe returned immediately with a fixed answer, which
 proves `updatedInput` works but not that Claude Code will block on this hook for

@@ -381,7 +381,34 @@ async def test_a_question_the_stub_cannot_answer_falls_back_to_the_terminal(allo
     response = await client.post("/v1/questions", json=QUESTION_BODY)
 
     assert response.status_code == 200
-    assert response.json() == {"answer": None}
+    assert response.json() == {"answer": None, "answers": None}
+
+
+async def test_several_questions_the_stub_cannot_answer_fall_back_together(allowing) -> None:
+    """Several in one call are answered in `answers`, all of them or none."""
+    client, _ = allowing
+    body = {
+        "session_id": "session-1",
+        "tool_use_id": "toolu_ask",
+        "questions": [
+            {"question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]},
+            {"question": "Which size?", "header": "Size", "options": [{"label": "Small"}]},
+        ],
+    }
+
+    response = await client.post("/v1/questions", json=body)
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": None, "answers": None}
+
+
+async def test_a_body_with_no_question_at_all_is_left_to_the_terminal(allowing) -> None:
+    client, _ = allowing
+
+    response = await client.post("/v1/questions", json={"session_id": "s"})
+
+    assert response.status_code == 200
+    assert response.json()["answer"] is None
 
 
 async def test_the_question_endpoint_rejects_a_body_with_no_options(allowing) -> None:

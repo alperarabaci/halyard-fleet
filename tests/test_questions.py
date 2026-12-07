@@ -152,6 +152,32 @@ async def test_a_retried_call_returns_the_same_open_question(store: QuestionStor
     assert first.request_id == second.request_id
 
 
+async def test_the_questions_of_one_call_are_told_apart_by_their_part(
+    store: QuestionStore,
+) -> None:
+    """Several questions of one call share its `tool_use_id`. A retry finds the
+    one it repeats, and the next question is a question of its own."""
+    first = await open_question(store, tool_use_id="toolu_ask", part=1, parts=2)
+    second = await open_question(store, tool_use_id="toolu_ask", part=2, parts=2)
+    again = await open_question(store, tool_use_id="toolu_ask", part=2, parts=2)
+
+    assert first.request_id != second.request_id
+    assert again.request_id == second.request_id
+
+
+async def test_questions_given_a_deadline_share_it(
+    store: QuestionStore, clock: ManualClock
+) -> None:
+    """The second of two asked in one call is opened later, and still ends when
+    the first does: the bridge waits on both in one request."""
+    until = store.deadline()
+    first = await open_question(store, part=1, parts=2, until=until)
+    clock.advance(90)
+    second = await open_question(store, question="Which size?", part=2, parts=2, until=until)
+
+    assert first.expires_at == second.expires_at == START + TTL
+
+
 async def test_shutdown_leaves_open_questions_unanswered(store: QuestionStore) -> None:
     """A bridge blocked on us is told to fall back to the terminal, not left to
     wait out its own timeout."""

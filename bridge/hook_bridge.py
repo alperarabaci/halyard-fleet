@@ -377,49 +377,66 @@ def emit_answers(updated_input: dict) -> None:
     sys.stdout.flush()
 
 
-def _single_question(tool_input: dict) -> dict | None:
-    """The one single-select question we can answer from a phone, or None.
+def _answerable_questions(tool_input: dict) -> list[dict] | None:
+    """The questions of one call, or None when the call is not shaped the way
+    Claude Code writes it.
 
-    The MVP handles exactly one question, not multi-select. More than one, or a
-    `multiSelect` option, is left to the terminal rather than folded into
-    something a row of buttons cannot honestly represent — and `note`d, so a
-    silent cap does not read as coverage.
+    Everything that is goes to the control plane — several questions, ones that
+    take several picks — which asks what it can and tells the phone about what
+    it cannot. Only a shape nothing could be asked from stays here, `note`d, so
+    a silent cap does not read as coverage.
     """
     questions = tool_input.get("questions")
-    if not isinstance(questions, list) or len(questions) != 1:
-        if questions:
-            note(f"AskUserQuestion: {len(questions)} questions, leaving it to the terminal")
+    if not isinstance(questions, list) or not questions:
         return None
-    question = questions[0]
-    if not isinstance(question, dict) or question.get("multiSelect"):
-        note("AskUserQuestion: multiSelect, leaving it to the terminal")
-        return None
-    options = question.get("options")
-    if not isinstance(options, list) or not options:
-        return None
-    return question
+    for question in questions:
+        if not isinstance(question, dict) or not question.get("question"):
+            note("AskUserQuestion: a question with no text, leaving it to the terminal")
+            return None
+    return questions
 
 
-def question_body(payload: dict, question: dict) -> dict:
-    """What `/v1/questions` is posted. Claude Code fields only, like the tool."""
-    transcript = payload.get("transcript_path")
-    options = [
+def _options(question: dict) -> list[dict]:
+    return [
         {"label": o.get("label"), "description": o.get("description")}
         for o in question.get("options", [])
         if isinstance(o, dict) and o.get("label")
     ]
-    return {
+
+
+def question_body(payload: dict, questions: list[dict]) -> dict:
+    """What `/v1/questions` is posted. Claude Code fields only, like the tool.
+
+    A lone question goes as `question` and `options`, the shape every control
+    plane takes; several go as `questions`, to be asked one after another.
+    """
+    transcript = payload.get("transcript_path")
+    body = {
         "session_id": payload.get("session_id") or "unknown",
         "agent_id": "claude-code",
-        "question": question.get("question") or "",
-        "header": question.get("header"),
-        "options": options,
         "tool_use_id": payload.get("tool_use_id"),
         "cwd": payload.get("cwd"),
         "project_dir": os.environ.get("CLAUDE_PROJECT_DIR"),
         "role": os.environ.get("HALYARD_ROLE") or None,
         "session_name": session_name(transcript),
     }
+    if len(questions) == 1:
+        question = questions[0]
+        body["question"] = question.get("question") or ""
+        body["header"] = question.get("header")
+        body["options"] = _options(question)
+        body["multi_select"] = bool(question.get("multiSelect"))
+    else:
+        body["questions"] = [
+            {
+                "question": question.get("question") or "",
+                "header": question.get("header"),
+                "options": _options(question),
+                "multi_select": bool(question.get("multiSelect")),
+            }
+            for question in questions
+        ]
+    return body
 
 
 def answer_question(payload: dict, url: str, timeout: float) -> int:
@@ -432,28 +449,38 @@ def answer_question(payload: dict, url: str, timeout: float) -> int:
     the desk the way a command is dangerous to leave unapproved.
     """
     tool_input = payload.get("tool_input") or {}
-    question = _single_question(tool_input)
-    if question is None:
+    questions = _answerable_questions(tool_input)
+    if questions is None:
         return DEFER_EXIT_CODE
 
-    body = question_body(payload, question)
-    if not body["options"]:
-        return DEFER_EXIT_CODE
+    body = question_body(payload, questions)
+    texts = [question.get("question") for question in questions]
 
     try:
-        answer = ask(url, body, timeout, endpoint="/v1/questions").get("answer")
+        replied = ask(url, body, timeout, endpoint="/v1/questions")
     except Exception as exc:
         note(f"question fell back to the terminal: {exc}")
         return DEFER_EXIT_CODE
 
-    if not isinstance(answer, str) or not answer:
-        # Nobody chose, the gate was paused, or delivery failed. The terminal
-        # picker is still standing and gets it.
+    if len(questions) == 1:
+        answer = replied.get("answer")
+        answers = {texts[0]: answer} if isinstance(answer, str) and answer else None
+    else:
+        answers = replied.get("answers")
+        if not isinstance(answers, dict) or any(
+            not isinstance(answers.get(text), str) or not answers.get(text) for text in texts
+        ):
+            answers = None
+
+    if answers is None:
+        # Nobody chose, the gate was paused, or delivery failed — for any one
+        # of them. The terminal picker is still standing and gets them all.
         return DEFER_EXIT_CODE
 
-    # Keyed by the question text, exactly as measured. The rest of the input is
-    # carried through untouched so the tool sees what it expected plus the answer.
-    updated = {**tool_input, "answers": {question.get("question"): answer}}
+    # Keyed by each question's text, exactly as measured. The rest of the input
+    # is carried through untouched so the tool sees what it expected plus the
+    # answers.
+    updated = {**tool_input, "answers": {text: answers[text] for text in texts}}
     emit_answers(updated)
     return 0
 

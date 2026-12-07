@@ -46,7 +46,7 @@ from halyard.core.events import RiskLevel, Role
 from halyard.core.gate import Gate
 from halyard.core.left_questions import LeftQuestions
 from halyard.core.policy import Policy
-from halyard.core.questions import Choice, QuestionRequest, QuestionStore
+from halyard.core.questions import Asked, Choice, QuestionRequest, QuestionStore
 from halyard.core.redaction import Redactor
 from halyard.core.registry import SessionRegistry
 from halyard.core.seats import configured
@@ -187,19 +187,36 @@ class QuestionOptionBody(BaseModel):
     description: str | None = None
 
 
+class QuestionItemBody(BaseModel):
+    """One question of several asked in one `AskUserQuestion` call."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str
+    options: list[QuestionOptionBody]
+    header: str | None = None
+    multi_select: bool = False
+
+
 class QuestionRequestBody(BaseModel):
     """What the bridge posts when it sees an `AskUserQuestion`.
 
-    A single question and its options — the MVP handles one at a time, and the
-    bridge sends the rest back to the terminal rather than folding them together.
+    One question in `question` and `options`, or several in `questions`, which
+    are asked one after another and answered together in `answers`. The bridge
+    sends a lone question the first way, so a control plane from before
+    `questions` still answers it.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     session_id: str
-    question: str
-    options: list[QuestionOptionBody]
+    question: str = ""
+    options: list[QuestionOptionBody] = []
+    questions: list[QuestionItemBody] = []
     header: str | None = None
+    #: Several options may be picked. A control plane from before it ignores
+    #: it and offers the question as single-choice.
+    multi_select: bool = False
     agent_id: str = runtimes.DEFAULT
     tool_use_id: str | None = None
     cwd: str | None = None
@@ -215,9 +232,13 @@ class QuestionResponse(BaseModel):
     failed. The bridge reads that as "say nothing", and the terminal picker —
     which never went away — takes the choice. The opposite of the approval
     response, whose silence would be dangerous; here silence is the safe fallback.
+
+    `answers` is the reply to `questions`: every answer keyed by its question's
+    text, or null when any one of them was left unanswered.
     """
 
     answer: str | None = None
+    answers: dict[str, str] | None = None
 
 
 class MessageBody(BaseModel):
@@ -827,6 +848,31 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         bridge's HTTP timeout. Unlike `/v1/approvals`, an empty answer is safe:
         it sends the choice back to the terminal picker rather than deciding it.
         """
+        if body.questions:
+            answers = await questions.ask_several(
+                session_id=body.session_id,
+                agent_id=body.agent_id,
+                questions=[
+                    Asked(
+                        question=item.question,
+                        options=[
+                            Choice(label=o.label, description=o.description) for o in item.options
+                        ],
+                        header=item.header,
+                        multi_select=item.multi_select,
+                    )
+                    for item in body.questions
+                ],
+                tool_use_id=body.tool_use_id,
+                cwd=body.cwd,
+                project_dir=body.project_dir,
+                role=body.role,
+                session_name=body.session_name,
+            )
+            return QuestionResponse(answers=answers)
+        if not body.question:
+            # Neither shape: nothing to put in front of anybody, so the desk keeps it.
+            return QuestionResponse(answer=None)
         outcome = await questions.ask(
             session_id=body.session_id,
             agent_id=body.agent_id,
@@ -838,6 +884,7 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             project_dir=body.project_dir,
             role=body.role,
             session_name=body.session_name,
+            multi_select=body.multi_select,
         )
         return QuestionResponse(answer=outcome.answer)
 
