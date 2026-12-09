@@ -444,10 +444,12 @@ def test_antigravity_hooks_are_keyed_by_name_not_wrapped(tmp_path: Path) -> None
     written = antigravity_hooks(project)
     assert list(written) == ["halyard"]
     assert "hooks" not in written
-    assert set(written["halyard"]) == {"PreToolUse", "Stop", "PreInvocation"}
+    # Its replies and nothing else: no gate, since its approvals stay in the
+    # app, and nothing that delivers, since Halyard sends it nothing.
+    assert set(written["halyard"]) == {"Stop"}
 
 
-def test_pretooluse_is_grouped_and_stop_is_flat(tmp_path: Path) -> None:
+def test_stop_is_flat(tmp_path: Path) -> None:
     """The difference that would otherwise cost the relay silently.
 
     Antigravity groups the tool events behind a `matcher` and takes every other
@@ -460,10 +462,42 @@ def test_pretooluse_is_grouped_and_stop_is_flat(tmp_path: Path) -> None:
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
     spec = antigravity_hooks(project)["halyard"]
 
-    assert spec["PreToolUse"][0]["matcher"] == "run_command"
-    assert spec["PreToolUse"][0]["hooks"][0]["command"].endswith("hook.sh")
     assert "hooks" not in spec["Stop"][0], "Stop takes handlers directly"
     assert spec["Stop"][0]["command"].endswith("relay.py")
+
+
+def test_what_an_older_release_wired_and_this_one_does_not_is_taken_off(
+    tmp_path: Path,
+) -> None:
+    """A gate, which made every call two approvals, a card and the app's own;
+    and `PreInvocation`, whose script delivered what Halyard no longer sends.
+    Another tool's gate, under its own name, is not Halyard's to take."""
+    project = repo(tmp_path)
+    (project / ".agents").mkdir()
+    ours = str(wiring.BRIDGE_DIR / "hook.sh")
+    relay = str(wiring.BRIDGE_DIR / "relay.py")
+    inject = str(wiring.BRIDGE_DIR / "inject.py")
+    (project / ".agents" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "halyard": {
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": ours}]}],
+                    "PreInvocation": [{"command": inject}],
+                    "Stop": [{"command": relay}],
+                },
+                "safety-gate": {
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "/x.sh"}]}]
+                },
+            }
+        )
+    )
+
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+
+    written = antigravity_hooks(project)
+    assert set(written["halyard"]) == {"Stop"}
+    assert [h["command"] for h in written["halyard"]["Stop"]] == [relay]
+    assert written["safety-gate"]["PreToolUse"][0]["hooks"][0]["command"] == "/x.sh"
 
 
 def test_another_tools_hooks_in_that_file_survive(tmp_path: Path) -> None:
@@ -510,7 +544,7 @@ def test_wiring_antigravity_twice_does_not_duplicate_the_hook(tmp_path: Path) ->
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
 
     spec = antigravity_hooks(project)["halyard"]
-    assert len(spec["PreToolUse"]) == 1
+    assert set(spec) == {"Stop"}
     assert len(spec["Stop"]) == 1
 
 

@@ -109,6 +109,13 @@ class Hooks:
     #: of these, however wide — `**` would otherwise let an agent rewrite the
     #: gate it is being asked through, with no card.
     guarded: tuple[str, ...] = ()
+    #: Whether Halyard puts its gate (`PreToolUse`) in front of this runtime's
+    #: calls. False leaves its approvals in its own prompts: it is wired for
+    #: its replies and nothing else, `doctor` does not ask for a gate, and
+    #: wiring takes one off that an older release put there. Nothing Halyard
+    #: decides about a call — a card, `writes:`, refusing a commit — reaches
+    #: such a runtime.
+    gate: bool = True
 
 
 @dataclass(frozen=True)
@@ -363,6 +370,17 @@ class RuntimeSpec:
     #: effort it names — `(level, text)` lines, as `check_session` returns.
     #: Called by `doctor` with the model and the effort.
     check_model: Callable[..., list[tuple[str, str]]] | None = None
+    #: Why Halyard never puts work to this runtime by itself, or empty for one
+    #: it may. Such a runtime takes what a person sends it, a hand-run
+    #: transition included, and its replies come back as any other's; but no
+    #: one-shot turn runs on a model it claims, and no workflow step sends to
+    #: one of its agents. A configuration asking for either is refused when
+    #: Halyard starts, with this as the reason, and said on the phone.
+    refuses_unattended: str = ""
+    #: Why Halyard sends this runtime nothing at all — a message typed for it,
+    #: a transition run by hand — or empty for one it delivers to. Said in the
+    #: chat instead of trying; its replies still come back as anyone's.
+    takes_no_messages: str = ""
 
     def on_this_machine(self) -> bool:
         return self.present() if self.present else bool(shutil.which(self.binary))

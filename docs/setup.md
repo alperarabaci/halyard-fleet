@@ -79,7 +79,7 @@ document:
 - Codex: `.codex/hooks.json`
 - opencode: `.opencode/plugins/halyard.ts`, and a `permission` block in `opencode.json` — see [opencode](#opencode)
 - ZCode: `.zcode/config.json` — see [ZCode](#zcode)
-- Antigravity: `.agents/hooks.json`
+- Antigravity: `.agents/hooks.json` — its replies only: its approvals stay in the app (see [limitations](limitations.md))
 
 **Add the hooks files to the project's `.gitignore`.** They name absolute paths, so a
 committed one arrives on the next machine pointing at a home directory that

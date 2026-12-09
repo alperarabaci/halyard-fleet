@@ -101,6 +101,24 @@ def for_model(model: str | None) -> str:
     return DEFAULT
 
 
+def refuses_unattended(runtime: str | None) -> str:
+    """Why Halyard puts no work to `runtime` by itself, or empty when it may.
+    See `RuntimeSpec.refuses_unattended`."""
+    spec = discover().get(runtime) if runtime else None
+    return spec.refuses_unattended if spec is not None else ""
+
+
+def unattended_refusal(model: str | None) -> str:
+    """For a model a one-shot turn names: a sentence saying it will not run
+    and why, or empty when it may."""
+    runtime = for_model(model)
+    why = refuses_unattended(runtime)
+    if not why:
+        return ""
+    spec = discover()[runtime]
+    return f"{model} runs on {spec.human}, where Halyard runs no turn of its own: {why}"
+
+
 def guarded() -> tuple[str, ...]:
     """Every name a runtime's gate lives under, for `writes:` to stay out of.
 

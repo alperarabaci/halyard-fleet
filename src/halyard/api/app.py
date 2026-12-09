@@ -24,7 +24,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from halyard import __version__
+from halyard import __version__, unattended
 from halyard.agents import registry as runtimes
 from halyard.channels.stub import StubChannel
 from halyard.channels.telegram import TelegramApi, TelegramChannel
@@ -298,29 +298,6 @@ class OwnBody(BaseModel):
 
 class OwnResponse(BaseModel):
     marked: bool
-
-
-class InjectBody(BaseModel):
-    """What the `PreInvocation` hook asks: is anything owed to this session?"""
-
-    model_config = ConfigDict(extra="ignore")
-
-    session_id: str
-    #: Whichever runtime asked. Only one queues anything, and the bridge always
-    #: says which it is — a name written here would be this module knowing about
-    #: a runtime, which is what `RuntimeSpec` exists to prevent.
-    agent_id: str = runtimes.DEFAULT
-
-
-class InjectResponse(BaseModel):
-    """Antigravity's own shape, passed through by the bridge untouched.
-
-    `injectSteps` with `{"userMessage": ...}` is the only way a message enters
-    a conversation as a turn the person typed. `agentapi send-message` can file
-    a `SYSTEM_MESSAGE` and nothing else.
-    """
-
-    injectSteps: list[dict] = Field(default_factory=list)  # noqa: N815 — their spelling
 
 
 class HealthResponse(BaseModel):
@@ -684,8 +661,13 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
                     kind=last_said.HALYARD,
                 )
         # The same for a setting that was ignored: the person who can fix it
-        # is on the phone, not reading this machine's log.
-        for sentence in settings.ignored:
+        # is on the phone, not reading this machine's log. And for anything
+        # the configuration asks Halyard to put, by itself, to a runtime that
+        # refuses it — see `halyard.unattended`.
+        refused = unattended.refusals(settings, configured_projects().values())
+        for sentence in refused:
+            logger.warning("Refused: %s", sentence)
+        for sentence in [*settings.ignored, *refused]:
             with contextlib.suppress(Exception):
                 await resolved_channel.send_message(
                     "halyard",
@@ -752,7 +734,7 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
     app.state.runner = runner
     # Every runtime, by name. `runner` above is the Claude Code one, kept for
     # callers with a single question in mind; anything that has to reach a
-    # particular runtime — `/v1/inject` does — needs the whole set.
+    # particular runtime needs the whole set.
     app.state.runners = by_runtime
 
     @app.middleware("http")
@@ -969,24 +951,6 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         """
         registry.mark_own(body.session_id, body.label)
         return OwnResponse(marked=True)
-
-    @app.post("/v1/inject", response_model=InjectResponse)
-    async def inject(body: InjectBody) -> InjectResponse:
-        """Hand over whatever a session is owed, once.
-
-        Answers immediately. A model call is blocked behind this, and every
-        invocation in every Antigravity session pays the round trip — so it
-        does no work beyond emptying a list.
-
-        Only a runtime that has somewhere to put messages is asked. The other
-        two deliver a real user turn directly and never queue anything, so a
-        request naming one of them is answered with nothing rather than with
-        an error: a hook that gets an error is a hook that logs a failure on
-        every turn for a runtime that was never involved.
-        """
-        runner = by_runtime.get(body.agent_id)
-        waiting = runner.take_pending(body.session_id) if hasattr(runner, "take_pending") else []
-        return InjectResponse(injectSteps=[{"userMessage": text} for text in waiting])
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:

@@ -3,9 +3,9 @@
 import shutil
 
 from halyard.agents.antigravity.runner import (
+    NO_MESSAGES,
     AntigravityRunner,
     find_antigravity_binary,
-    language_server_endpoints,
 )
 from halyard.agents.antigravity.sessions import find_session, list_named_sessions
 from halyard.agents.base import SessionRef
@@ -28,18 +28,31 @@ def _runner(settings=None) -> AntigravityRunner:
     return AntigravityRunner()
 
 
-def _check_available(**_) -> list[tuple[str, str]]:
-    """Installed, and open.
+def _claims_model(model: str) -> bool:
+    """`gemini-3-pro`, `gemini-3-flash`: the models only Antigravity runs here.
 
-    The second half is a warning rather than a failure: the gate works whether
-    or not the application is running, and only delivery needs it. Said out
-    loud because this is the one runtime with no CLI to fall back on, so a
-    closed application means messages simply do not arrive.
+    Claimed so that a one-shot turn naming one is known to be asked of
+    Antigravity and refused for it — see `UNATTENDED` — rather than handed to
+    the default runtime, which has no such model and fails the turn with
+    nothing to say why.
     """
+    return model.strip().lower().startswith("gemini-")
+
+
+#: Why Halyard puts no work to Antigravity by itself. What a person sends goes,
+#: a hand-run transition among it, and replies come back; an inspection, a
+#: commit message or a workflow step would be Halyard driving it unattended.
+UNATTENDED = (
+    "Google suspends accounts over automated use of Antigravity, so Halyard only "
+    "carries what a person sends it and what it says back"
+)
+
+
+def _check_available(**_) -> list[tuple[str, str]]:
+    """Installed. Whether it is open does not matter here: Halyard sends it
+    nothing, and its replies come back through its own hook while it runs."""
     if find_antigravity_binary() is None:
         return [("fail", "Antigravity is not installed on this machine")]
-    if not language_server_endpoints():
-        return [("warn", "Antigravity is not running, so nothing can be sent")]
     return []
 
 
@@ -76,11 +89,8 @@ def _check_session(ref, **_) -> list[tuple[str, str]]:
 #: `Stop` written in the grouped shape has no `command` where Antigravity looks
 #: for one, so the relay never runs while everything reports itself wired.
 #:
-#: `PreInvocation` is Antigravity-only, and it is how a person gets a word in.
-#: It is the one hook that answers with `injectSteps`, and a
-#: `{"userMessage": ...}` step is the only way text enters a conversation as a
-#: turn somebody typed — `agentapi send-message` can file a `SYSTEM_MESSAGE`
-#: and nothing else.
+#: Only the relay is wired: no gate (see `gate=` below), and nothing that
+#: delivers, since Halyard sends it nothing (see `runner.NO_MESSAGES`).
 RUNTIME = RuntimeSpec(
     name="antigravity",
     human="Antigravity",
@@ -90,10 +100,14 @@ RUNTIME = RuntimeSpec(
         settings=".agents/hooks.json",
         matcher="run_command",
         dialect="named",
-        extra=(("PreInvocation", None, "inject.py", 15),),
         grouped=("PreToolUse", "PostToolUse"),
         disableable=True,
         guarded=(".agents",),
+        # Its approvals stay in its own prompts. A command leaving the sandbox
+        # is asked again in the desktop app however the hook answers — the
+        # app ignores a hook that tries to grant that, deliberately — so a
+        # card on the phone only ever made it two approvals instead of one.
+        gate=False,
     ),
     runner=_runner,
     find_session=late("halyard.agents.antigravity", "find_session"),
@@ -102,6 +116,9 @@ RUNTIME = RuntimeSpec(
     sessions_hint="the conversation names in the Antigravity application",
     check_available=_check_available,
     check_session=_check_session,
+    claims_model=_claims_model,
+    refuses_unattended=UNATTENDED,
+    takes_no_messages=NO_MESSAGES,
 )
 
 __all__ = [
@@ -110,6 +127,5 @@ __all__ = [
     "SessionRef",
     "find_antigravity_binary",
     "find_session",
-    "language_server_endpoints",
     "list_named_sessions",
 ]

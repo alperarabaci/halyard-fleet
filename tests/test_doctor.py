@@ -12,6 +12,7 @@ README tells people to copy into `.env`.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 from halyard import doctor
@@ -820,3 +821,74 @@ def test_a_log_level_that_was_ignored_is_a_warning_in_doctor() -> None:
 
     [line] = doctor._ignored(typo)
     assert line.startswith(f"{doctor.WARN}HALYARD_LOG_LEVEL is 'DEBUGG', which is not a level")
+
+
+def test_a_gemini_model_for_halyard_s_own_turns_is_a_failure_in_doctor() -> None:
+    """Refused when Halyard starts, so doctor says it as a fault to fix: the
+    turns it names will not run."""
+    from halyard.core.config_file import projects_from_yaml
+
+    [project] = projects_from_yaml(
+        "projects:\n  alpha-engine:\n    inspections:\n"
+        "      proof: {file: NOTES/p.md, model: gemini-3-pro}\n"
+    )
+
+    lines = doctor._refused(one_shot_settings(commit_model="gemini-3-flash"), [project])
+
+    assert len(lines) == 2
+    assert all(line.startswith(doctor.FAIL) for line in lines)
+    assert "HALYARD_COMMIT_MODEL: gemini-3-flash runs on Antigravity" in lines[0]
+    assert "alpha-engine's inspection proof: gemini-3-pro runs on Antigravity" in lines[1]
+
+
+def test_models_on_other_runtimes_are_nothing_to_doctor() -> None:
+    assert doctor._refused(one_shot_settings(commit_model="haiku"), []) == []
+
+
+# --- a runtime whose approvals stay in its own prompts ------------------------
+
+
+def gated_check(tmp_path: Path, config: dict | None):
+    """`doctor`'s look at an Antigravity agent's project, with this hooks file."""
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if config is not None:
+        (tmp_path / ".agents").mkdir()
+        (tmp_path / ".agents" / "hooks.json").write_text(json.dumps(config))
+    seat = Seat("gdrv", "antigravity", "a-conversation", None, Role.DRIVER)
+    return doctor._check_gated_project("gdrv", None, seat, str(tmp_path))
+
+
+def test_antigravity_without_a_gate_is_how_it_should_be(tmp_path: Path) -> None:
+    relay = str(doctor.BRIDGE_DIR / "relay.py")
+
+    lines, problems = gated_check(tmp_path, {"halyard": {"Stop": [{"command": relay}]}})
+
+    assert problems == 0
+    assert any("approvals stay in Antigravity's own prompts" in line for line in lines)
+    assert not any("no PreToolUse hook" in line for line in lines)
+
+
+def test_a_gate_an_older_release_put_on_antigravity_is_a_warning(tmp_path: Path) -> None:
+    hook = str(doctor.BRIDGE_DIR / "hook.sh")
+    relay = str(doctor.BRIDGE_DIR / "relay.py")
+    config = {
+        "halyard": {
+            "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": hook}]}],
+            "Stop": [{"command": relay}],
+        }
+    }
+
+    lines, problems = gated_check(tmp_path, config)
+
+    assert problems == 0
+    assert any("`halyard wire` takes it off" in line for line in lines)
+
+
+def test_antigravity_with_no_hooks_file_is_missing_its_replies(tmp_path: Path) -> None:
+    lines, problems = gated_check(tmp_path, None)
+
+    assert problems == 1
+    assert any("its replies will not reach the channel" in line for line in lines)

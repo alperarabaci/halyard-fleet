@@ -72,7 +72,7 @@ halyard-fleet/
 │   ├── core/          # the path a request takes: events, seats, approvals, policy,
 │   │                  # grants, audit, redaction — and the usage it leaves behind
 │   ├── agents/        # the runtime protocol; Claude Code, Codex, opencode, ZCode,
-│   │                  # and Antigravity, built and not shipped
+│   │                  # and Antigravity, whose replies come back and which is sent nothing
 │   ├── channels/      # the channel protocol, a stub for tests, and Telegram
 │   ├── api/           # the FastAPI app the bridges call
 │   ├── commands/      # a project's own commands: /command, and a transition's
@@ -96,7 +96,6 @@ halyard-fleet/
 │   ├── relay.py           # the Stop-hook relay, which fails open on purpose
 │   ├── compaction.py      # hands a session its record back after a compaction
 │   ├── opencode.ts        # the gate, as an opencode plugin
-│   ├── inject.py          # Antigravity: what was said while it was not listening
 │   ├── observe.sh         # an optional payload observer, not the gate
 │   └── _settings.py       # config lookup with no dependency on the package
 ├── scripts/           # applying a hook change across projects, and rolling it back

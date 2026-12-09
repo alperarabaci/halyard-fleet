@@ -1,5 +1,16 @@
 # Antigravity hook behaviour
 
+> **Where things stand (December 2026).** Halyard now wires Antigravity for its
+> replies alone (`Stop`). It puts no gate in front of its calls — a command
+> leaving the sandbox was asked again in the app however the hook answered — and
+> sends it nothing: Antigravity 2.38.0 starts its language server with
+> `--read_host_bridge_token_from_stdin` instead of `--csrf_token`, so the token
+> that delivery read off the process table is no longer on any command line, and
+> `agentapi send-message --as-user` is offered only to the application's own
+> sidecars. What is below about the gate, `agentapi` delivery and
+> `PreInvocation` is the record of how those worked before; the parts about
+> `Stop` and the transcript are still what the relay is built on.
+
 What was found before writing any adapter, and how each part was established.
 Two sources, kept apart on purpose:
 
