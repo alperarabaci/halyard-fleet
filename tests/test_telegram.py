@@ -3415,44 +3415,51 @@ async def test_a_workflow_step_is_not_sent_to_an_antigravity_agent(tmp_path: Pat
     assert "Nothing was sent to <b>gdrv</b>: a workflow step sends on its own" in said
 
 
-async def test_a_message_typed_for_an_antigravity_agent_is_not_sent_and_says_why(
+async def test_a_message_typed_for_an_antigravity_agent_is_delivered_when_allowed(
     tmp_path: Path,
 ) -> None:
-    """Halyard sends Antigravity nothing: said rather than tried, so the person
-    knows to paste it into the app."""
+    """Operator-initiated messages go to Antigravity's runner (which delivers
+    through the official sidecar), while unattended workflow steps remain
+    refused above."""
     from halyard.core.seats import Seat
 
-    channel, api, runner, _ = await wired(tmp_path)
+    channel, _api, runner, _ = await wired(tmp_path)
+    channel._runners["antigravity"] = runner
     channel._seats = [Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER)]
 
     await channel._forward_to_session("develop it", "tester", DRV_CHAT, None)
     await drain()
 
-    assert runner.sent == []
-    said = api.sent[-1]["text"]
-    assert said.startswith("📋 Nothing was sent to <b>gdrv</b>:")
-    assert "paste it into the app" in said
+    assert runner.sent == [("session-drv", "develop it")]
 
 
-async def test_a_transition_run_towards_an_antigravity_agent_shows_its_text_to_paste(
+async def test_a_manual_transition_preserves_text_when_antigravity_sidecar_is_disconnected(
     tmp_path: Path,
 ) -> None:
-    """Not "sent to" and then "nothing was sent": refused before anything says
-    it went, with the text where the person asked for it, to copy."""
+    """If a hand-run `/transition` (such as a 35 KB `close` report) cannot be
+    delivered because the sidecar is disconnected, the prepared text is kept in
+    Telegram rather than discarded — even when run in the target's own chat."""
+    from halyard.agents.antigravity.runner import AntigravityRunner
+    from halyard.agents.base import SessionRef
+    from halyard.channels.telegram.adapter import _SeatDelivery
     from halyard.core.seats import Seat
 
-    channel, api, runner, _ = await wired(tmp_path)
+    channel, api, _, _ = await wired(tmp_path)
+    ag_runner = AntigravityRunner()
+    ag_runner.resolve = lambda name: SessionRef(session_id="conv-1", name=name, cwd=None)
+    channel._runners["antigravity"] = ag_runner
     channel._seats = [
-        Seat("nav", "claude-code", "session-nav", NAV_CHAT, Role.NAVIGATOR),
         Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER),
     ]
 
-    await channel._forward_to_seat("gdrv Build the loader.", "tester", NAV_CHAT, None)
+    report = "---\n# Close Report\n" + ("Inspection finding line.\n" * 400)
+    delivery = _SeatDelivery(channel, "tester", DRV_CHAT, None, landing=None)
+    await delivery.to_seat("gdrv", report)
     await drain()
 
-    texts = [sent["text"] for sent in api.sent]
-    assert runner.sent == []
-    assert not any(text.startswith("→ sent to") for text in texts)
-    assert any("Nothing was sent to <b>gdrv</b>" in text for text in texts)
-    assert texts[-1] == "Build the loader."
-    assert all(sent["chat_id"] == NAV_CHAT for sent in api.sent)
+    texts = [sent["text"] for sent in api.sent if sent["chat_id"] == DRV_CHAT]
+    assert any("sidecar" in text.lower() for text in texts)
+    assert any("The prepared text, to paste in:" in text for text in texts)
+    joined = "\n".join(texts)
+    assert "# Close Report" in joined
+    assert "Inspection finding line." in joined

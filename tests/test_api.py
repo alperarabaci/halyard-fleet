@@ -609,3 +609,64 @@ async def test_a_gemini_model_for_halyard_s_own_turns_starts_the_service_and_is_
     assert sentence.startswith("⚠️ HALYARD_INSPECTION_MODEL: gemini-3-pro runs on Antigravity")
     assert "Those turns do not run" in sentence
     assert "Refused: HALYARD_INSPECTION_MODEL" in caplog.text
+
+
+# --- local outbox for runtime-managed helpers ---------------------------------
+
+
+async def test_outbox_endpoints_deliver_and_report_health_liveness(allowing) -> None:
+    """`/v1/outbox/take` updates liveness visible in `/health`, hands over a
+    queued message, and `/v1/outbox/done` resolves `runner.send()`."""
+    import asyncio
+
+    client, app = allowing
+    runner = app.state.runners["antigravity"]
+
+    before = (await client.get("/health")).json()
+    assert before["outbox_connected"]["antigravity"] is False
+
+    empty = await client.post(
+        "/v1/outbox/take", json={"agent_id": "antigravity", "wait_seconds": 0}
+    )
+    assert empty.status_code == 200
+    assert empty.json() == {"delivery_id": None, "session_id": None, "text": None}
+
+    after = (await client.get("/health")).json()
+    assert after["outbox_connected"]["antigravity"] is True
+
+    send_task = asyncio.create_task(runner.send("conv-1", "please check tests"))
+    await asyncio.sleep(0.02)
+
+    taken = await client.post(
+        "/v1/outbox/take", json={"agent_id": "antigravity", "wait_seconds": 1}
+    )
+    assert taken.status_code == 200
+    payload = taken.json()
+    assert payload["session_id"] == "conv-1"
+    assert payload["text"] == "please check tests"
+    assert payload["delivery_id"]
+
+    done = await client.post(
+        "/v1/outbox/done",
+        json={"agent_id": "antigravity", "delivery_id": payload["delivery_id"], "ok": True},
+    )
+    assert done.status_code == 200
+    assert done.json() == {"acknowledged": True}
+    assert await send_task is True
+
+
+async def test_outbox_endpoints_ignore_runtimes_without_an_outbox(allowing) -> None:
+    client, _ = allowing
+
+    taken = await client.post(
+        "/v1/outbox/take", json={"agent_id": "claude-code", "wait_seconds": 1}
+    )
+    done = await client.post(
+        "/v1/outbox/done",
+        json={"agent_id": "claude-code", "delivery_id": "x", "ok": True},
+    )
+
+    assert taken.status_code == 200
+    assert taken.json() == {"delivery_id": None, "session_id": None, "text": None}
+    assert done.status_code == 200
+    assert done.json() == {"acknowledged": False}

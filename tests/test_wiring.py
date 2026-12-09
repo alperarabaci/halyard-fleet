@@ -576,6 +576,89 @@ def test_unwiring_antigravity_leaves_somebody_elses_hook_alone(tmp_path: Path) -
     assert "halyard" not in written
 
 
+def test_wiring_antigravity_installs_sidecar_and_never_edits_user_config(
+    tmp_path: Path, capsys
+) -> None:
+    """`halyard wire` installs `~/.gemini/config/sidecars/halyard/sidecar.json`
+    pointing at `bridge/sidecar.py`, leaves `config.json` untouched, and tells
+    the user how to enable the sidecar."""
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    config_file = sidecar.user_config_path()
+    assert not config_file.exists()
+
+    assert wiring.wire(project, runtimes=(ANTIGRAVITY,)) == 0
+
+    sidecar_file = sidecar.sidecar_path()
+    assert sidecar_file.is_file()
+    document = json.loads(sidecar_file.read_text(encoding="utf-8"))
+    assert document["command"] == "python3"
+    assert document["args"] == [str((wiring.BRIDGE_DIR / "sidecar.py").resolve())]
+    assert document["restart_policy"] == "always"
+    # User consent boundary: never auto-enable in ~/.gemini/config/config.json.
+    assert not config_file.exists()
+    out = capsys.readouterr().out
+    assert "not enabled" in out
+    assert '"enabled": true' in out
+
+
+def test_wiring_antigravity_twice_is_idempotent_for_sidecar(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+
+    sidecar_dir = sidecar.sidecar_path().parent
+    assert list(sidecar_dir.glob("*.bak")) == []
+
+
+def test_unwiring_antigravity_removes_only_this_installs_sidecar(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+    assert sidecar.sidecar_path().exists()
+
+    wiring.unwire(project, runtimes=(ANTIGRAVITY,))
+    assert not sidecar.sidecar_path().exists()
+
+    # Another checkout's sidecar is not touched by unwire.
+    other = sidecar.sidecar_path()
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(
+        json.dumps(
+            {
+                "command": "python3",
+                "args": ["/other/checkout/bridge/sidecar.py"],
+                "restart_policy": "always",
+            }
+        ),
+        encoding="utf-8",
+    )
+    wiring.unwire(project, runtimes=(ANTIGRAVITY,))
+    assert other.exists()
+
+
+def test_unwiring_claude_only_project_leaves_antigravity_sidecar_alone(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    ag_dir = tmp_path / "ag"
+    cl_dir = tmp_path / "cl"
+    ag_dir.mkdir()
+    cl_dir.mkdir()
+    ag_project = repo(ag_dir)
+    cl_project = repo(cl_dir)
+    wiring.wire(ag_project, runtimes=(ANTIGRAVITY,))
+    wiring.wire(cl_project, runtimes=(CLAUDE,))
+    assert sidecar.sidecar_path().exists()
+
+    wiring.unwire(cl_project)
+
+    assert sidecar.sidecar_path().exists()
+
+
 # --- which runtimes a project actually gets ----------------------------------
 
 

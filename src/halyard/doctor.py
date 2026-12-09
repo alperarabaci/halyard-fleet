@@ -413,13 +413,14 @@ def _one_shot_efforts(settings, projects) -> list[str]:
     ]
 
 
-def _refused(settings, projects) -> list[str]:
+def _refused(settings, projects, upkeep_jobs=None) -> list[str]:
     """What will not run because it would put work, by itself, to a runtime
     that refuses it: a fault to fix, though Halyard serves on without it. See
     `halyard.unattended`."""
-    from halyard import unattended
+    from halyard import unattended, upkeep
 
-    return [f"{FAIL}{sentence}" for sentence in unattended.refusals(settings, projects)]
+    jobs = upkeep.load_all() if upkeep_jobs is None else upkeep_jobs
+    return [f"{FAIL}{sentence}" for sentence in unattended.refusals(settings, projects, jobs)]
 
 
 def _one_shot_models(settings, projects) -> tuple[list[str], int]:
@@ -476,6 +477,7 @@ def _check_seat(
     seat,
     project_path: Path | None = None,
     settings=None,
+    health: dict | None = None,
 ) -> tuple[list[str], int]:
     """Everything one seat needs, checked against the runtime it actually is.
 
@@ -500,7 +502,10 @@ def _check_seat(
     # Can it be reached at all, before asking it anything. The runtime answers;
     # this only renders. Each of these checks was a branch here until the
     # package that knows the answer took it back.
-    reported, fatal = _render(spec.check_available, label, **spec.check_context(settings))
+    context = spec.check_context(settings)
+    if health is not None:
+        context["health"] = health
+    reported, fatal = _render(spec.check_available, label, **context)
     lines += reported
     if fatal:
         return lines, 1
@@ -931,7 +936,7 @@ def run() -> int:
         print(line)
 
     for seat in seats if settings_ok else []:
-        lines, found = _check_seat(seat, where.get(seat.project), settings)
+        lines, found = _check_seat(seat, where.get(seat.project), settings, health=health)
         problems += found
         for line in lines:
             print(line)
@@ -1011,6 +1016,7 @@ def run() -> int:
         ("permission_hook.sh", True),
         ("hook_bridge.py", True),
         ("relay.py", False),
+        ("sidecar.py", False),
     ):
         path = BRIDGE_DIR / name
         if not path.exists():

@@ -300,6 +300,38 @@ class OwnResponse(BaseModel):
     marked: bool
 
 
+class OutboxTakeBody(BaseModel):
+    """A runtime-managed helper polling for one pending human-initiated message."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
+    wait_seconds: float = 20.0
+
+
+class OutboxTakeResponse(BaseModel):
+    """One pending message to deliver, or empty when nothing arrived in time."""
+
+    delivery_id: str | None = None
+    session_id: str | None = None
+    text: str | None = None
+
+
+class OutboxDoneBody(BaseModel):
+    """The single-attempt delivery outcome reported by a runtime helper."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
+    delivery_id: str
+    ok: bool
+    error: str | None = None
+
+
+class OutboxDoneResponse(BaseModel):
+    acknowledged: bool
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     channel: str
@@ -310,6 +342,9 @@ class HealthResponse(BaseModel):
     can_send_messages: bool = False
     #: Which runtime each seat is, so a Codex seat is visible from outside.
     seats: dict[str, str] = Field(default_factory=dict)
+    #: Live helper connection state for runtimes that deliver through the
+    #: local outbox, keyed by runtime name.
+    outbox_connected: dict[str, bool] = Field(default_factory=dict)
     #: True while approvals are not being relayed — Halyard has stepped aside
     #: and Claude Code is deciding on its own. Visible from outside for the same
     #: reason as the field below.
@@ -664,7 +699,9 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         # is on the phone, not reading this machine's log. And for anything
         # the configuration asks Halyard to put, by itself, to a runtime that
         # refuses it — see `halyard.unattended`.
-        refused = unattended.refusals(settings, configured_projects().values())
+        from halyard import upkeep
+
+        refused = unattended.refusals(settings, configured_projects().values(), upkeep.load_all())
         for sentence in refused:
             logger.warning("Refused: %s", sentence)
         for sentence in [*settings.ignored, *refused]:
@@ -702,6 +739,11 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             # told to fall back to the terminal rather than waiting out its
             # timeout. The fail-open twin of the denial above.
             await question_store.shutdown()
+            # Unblock any helper long-polling an outbox or pending delivery.
+            for runtime_runner in by_runtime.values():
+                stop_runner = getattr(runtime_runner, "shutdown", None)
+                if callable(stop_runner):
+                    stop_runner()
             try:
                 await audit.record(
                     AuditRecord(
@@ -952,6 +994,37 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         registry.mark_own(body.session_id, body.label)
         return OwnResponse(marked=True)
 
+    @app.post("/v1/outbox/take", response_model=OutboxTakeResponse)
+    async def outbox_take(body: OutboxTakeBody) -> OutboxTakeResponse:
+        """Long-poll for one pending human-initiated message for `agent_id`.
+
+        Runtime-agnostic: delegates to whichever runner implements
+        `take_outbox`, and refreshes that runner's helper liveness on each poll.
+        """
+        target = by_runtime.get(body.agent_id)
+        take = getattr(target, "take_outbox", None)
+        if not callable(take):
+            return OutboxTakeResponse()
+        wait = max(0.0, min(float(body.wait_seconds), 25.0))
+        item = await take(wait_seconds=wait)
+        if item is None:
+            return OutboxTakeResponse()
+        return OutboxTakeResponse(
+            delivery_id=item.delivery_id,
+            session_id=item.session_id,
+            text=item.text,
+        )
+
+    @app.post("/v1/outbox/done", response_model=OutboxDoneResponse)
+    async def outbox_done(body: OutboxDoneBody) -> OutboxDoneResponse:
+        """Complete a pending outbox delivery with the helper's outcome."""
+        target = by_runtime.get(body.agent_id)
+        finish = getattr(target, "finish_outbox", None)
+        if not callable(finish):
+            return OutboxDoneResponse(acknowledged=False)
+        acknowledged = finish(body.delivery_id, ok=body.ok, error=body.error)
+        return OutboxDoneResponse(acknowledged=bool(acknowledged))
+
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return HealthResponse(
@@ -961,6 +1034,11 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             paused=gate.paused,
             can_send_messages=runner.available,
             seats={seat.label: seat.runtime for seat in configured_seats},
+            outbox_connected={
+                name: bool(check())
+                for name, runtime_runner in by_runtime.items()
+                if callable(check := getattr(runtime_runner, "outbox_connected", None))
+            },
             decides_without_a_human=settings.channel.decides_without_a_human,
         )
 

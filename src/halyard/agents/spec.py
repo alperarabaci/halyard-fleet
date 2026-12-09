@@ -335,6 +335,11 @@ class RuntimeSpec:
     #: The other half, and required with it — a gate that cannot be removed is
     #: worse than one that was never added. Same arguments, same return.
     uninstall: Callable[..., list[tuple[str, str]]] | None = None
+    #: Optional machine-level helper (such as a runtime-managed sidecar) wired
+    #: alongside a project's hooks. Called with `bridge_dir` by `wire` /
+    #: `unwire`, returning `(level, text)` lines in the same shape as `install`.
+    install_helper: Callable[[Path], list[tuple[str, str]]] | None = None
+    uninstall_helper: Callable[[Path], list[tuple[str, str]]] | None = None
     #: What becomes of a call this gate cannot get an answer for — the control
     #: plane down, or nobody replying in time. Empty means the rules `wire`
     #: prints are already right for this runtime.

@@ -2,8 +2,8 @@
 
 import shutil
 
+from halyard.agents.antigravity import sidecar
 from halyard.agents.antigravity.runner import (
-    NO_MESSAGES,
     AntigravityRunner,
     find_antigravity_binary,
 )
@@ -48,12 +48,35 @@ UNATTENDED = (
 )
 
 
-def _check_available(**_) -> list[tuple[str, str]]:
-    """Installed. Whether it is open does not matter here: Halyard sends it
-    nothing, and its replies come back through its own hook while it runs."""
+def _check_available(health: dict | None = None, **_) -> list[tuple[str, str]]:
+    """Installed, and — when the control plane answered — whether the sidecar is connected."""
     if find_antigravity_binary() is None:
         return [("fail", "Antigravity is not installed on this machine")]
-    return []
+    if not isinstance(health, dict):
+        return []
+    outbox = health.get("outbox_connected")
+    if not isinstance(outbox, dict) or "antigravity" not in outbox:
+        return []
+    if outbox["antigravity"]:
+        return [("ok", "Halyard sidecar is connected")]
+    lines = [
+        (
+            "warn",
+            "Halyard sidecar is not connected — messages cannot be sent until "
+            "Antigravity is open with the sidecar enabled",
+        )
+    ]
+    if not sidecar.is_enabled():
+        lines.append(
+            (
+                "",
+                f'enable "{sidecar.SIDECAR_ID}" under "sidecars" in '
+                f"{sidecar.user_config_path()} and restart Antigravity",
+            )
+        )
+    else:
+        lines.append(("", "open or restart Antigravity so it launches the sidecar"))
+    return lines
 
 
 def _check_session(ref, **_) -> list[tuple[str, str]]:
@@ -89,8 +112,9 @@ def _check_session(ref, **_) -> list[tuple[str, str]]:
 #: `Stop` written in the grouped shape has no `command` where Antigravity looks
 #: for one, so the relay never runs while everything reports itself wired.
 #:
-#: Only the relay is wired: no gate (see `gate=` below), and nothing that
-#: delivers, since Halyard sends it nothing (see `runner.NO_MESSAGES`).
+#: Only the relay hook is wired in `.agents/hooks.json` (no gate — see
+#: `gate=False`), alongside the global sidecar definition installed by
+#: `install_helper` for operator-initiated message delivery.
 RUNTIME = RuntimeSpec(
     name="antigravity",
     human="Antigravity",
@@ -116,9 +140,11 @@ RUNTIME = RuntimeSpec(
     sessions_hint="the conversation names in the Antigravity application",
     check_available=_check_available,
     check_session=_check_session,
+    check_wired=sidecar.check_wired,
+    install_helper=sidecar.install,
+    uninstall_helper=sidecar.uninstall,
     claims_model=_claims_model,
     refuses_unattended=UNATTENDED,
-    takes_no_messages=NO_MESSAGES,
 )
 
 __all__ = [

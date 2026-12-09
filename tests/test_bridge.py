@@ -1002,11 +1002,10 @@ def antigravity_transcript(tmp_path: Path, records: list[dict]) -> Path:
     return path
 
 
-def antigravity_stop(transcript: Path) -> dict:
+def antigravity_stop(transcript: Path, *, termination: str | None = "NO_TOOL_CALL") -> dict:
     """The documented Stop payload. Note there is no message field in it."""
-    return {
+    payload = {
         "executionNum": 1,
-        "terminationReason": "model_stop",
         "error": "",
         "fullyIdle": True,
         "conversationId": "conv-1",
@@ -1014,6 +1013,9 @@ def antigravity_stop(transcript: Path) -> dict:
         "transcriptPath": str(transcript),
         "modelName": "auto",
     }
+    if termination is not None:
+        payload["terminationReason"] = termination
+    return payload
 
 
 def test_the_relay_reads_antigravitys_reply_from_its_transcript(tmp_path: Path) -> None:
@@ -1084,6 +1086,135 @@ def test_a_turn_that_said_nothing_is_not_relayed(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert received == []
+
+
+@pytest.mark.parametrize("reason", ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"])
+def test_antigravity_non_normal_termination_skips_replaying_old_reply(
+    tmp_path: Path, reason: str
+) -> None:
+    """Canceled or errored turns must not replay the previous turn's
+    `PLANNER_RESPONSE` from `transcript.jsonl`; log the reason and exit 0."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "stale reply"}]
+    )
+    log_dir = tmp_path / "logs"
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        result = run_relay(
+            antigravity_stop(transcript, termination=reason),
+            HALYARD_URL=url,
+            HALYARD_BRIDGE_LOG_DIR=str(log_dir),
+        )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert received == []
+    logs = list(log_dir.glob("bridge-*.log"))
+    assert logs, "skipped termination should leave a note in the bridge log"
+    assert f"terminationReason={reason}" in logs[0].read_text(encoding="utf-8")
+
+
+def test_antigravity_missing_termination_reason_still_relays(tmp_path: Path) -> None:
+    """Payloads without `terminationReason` still relay as before."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}]
+    )
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        result = run_relay(antigravity_stop(transcript, termination=None), HALYARD_URL=url)
+
+    assert result.returncode == 0
+    assert received[0]["text"] == "ok"
+
+
+def test_antigravity_truncated_content_reads_untruncated_text_from_transcript_full(
+    tmp_path: Path,
+) -> None:
+    """When `transcript.jsonl` truncates `content`, `antigravity_reply` fetches
+    the matching `step_index` from sibling `transcript_full.jsonl`."""
+    sys.path.insert(0, str(REPO / "bridge"))
+    try:
+        import _settings
+    finally:
+        sys.path.remove(str(REPO / "bridge"))
+
+    transcript = antigravity_transcript(
+        tmp_path,
+        [
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 3, "content": "older"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 7,
+                "content": "short preview...",
+                "truncated_fields": ["content"],
+            },
+        ],
+    )
+    full_text = "Full untruncated final report.\n" + ("Detailed line.\n" * 200)
+    older = {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 3, "content": "older"}
+    (tmp_path / "transcript_full.jsonl").write_text(
+        json.dumps(older)
+        + "\n"
+        + json.dumps(
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 7, "content": full_text}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert _settings.antigravity_reply(str(transcript)) == full_text
+
+
+def test_antigravity_truncated_content_falls_back_when_transcript_full_is_missing(
+    tmp_path: Path,
+) -> None:
+    """If `transcript_full.jsonl` is absent, keep the truncated content rather
+    than dropping the reply."""
+    sys.path.insert(0, str(REPO / "bridge"))
+    try:
+        import _settings
+    finally:
+        sys.path.remove(str(REPO / "bridge"))
+
+    transcript = antigravity_transcript(
+        tmp_path,
+        [
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 7,
+                "content": "preview only",
+                "truncated_fields": ["content"],
+            }
+        ],
+    )
+
+    assert _settings.antigravity_reply(str(transcript)) == "preview only"
+
+
+def test_relay_logs_safe_one_line_note_on_connection_error_and_exits_zero(
+    tmp_path: Path,
+) -> None:
+    """Still fail-open (exit 0, empty stdout), but leave a content-free trace
+    in the bridge log when posting to the control plane fails."""
+    log_dir = tmp_path / "logs"
+    secret_text = "do-not-write-this-reply-to-bridge-log"
+    payload = {**STOP_PAYLOAD, "last_assistant_message": secret_text}
+
+    result = run_relay(
+        payload,
+        HALYARD_URL="http://127.0.0.1:1",
+        HALYARD_BRIDGE_LOG_DIR=str(log_dir),
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    logs = list(log_dir.glob("bridge-*.log"))
+    assert logs
+    logged = logs[0].read_text(encoding="utf-8")
+    assert "Stop relay failed:" in logged
+    assert secret_text not in logged
 
 
 # --- the context a card used to arrive without ---------------------------------

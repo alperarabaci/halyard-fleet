@@ -1,0 +1,77 @@
+# What this sample adds to your halyard.yaml — the one in your Halyard checkout.
+# One project with a navigator and a driver running in Antigravity Desktop,
+# coordinated by hand with `/transition`, while inspections run on Claude and
+# Codex (GPT). Keep your own `settings:`; put the project under `projects:` next
+# to any you already have, and fill in your own path, session names and groups.
+
+settings:
+  HALYARD_CHANNEL: telegram
+  TELEGRAM_BOT_TOKEN: "123456:replace-me"          # from @BotFather; secret
+  TELEGRAM_CHAT_ID: "-1001234567890"               # the group the bot is in
+  TELEGRAM_AUTHORIZED_USER_IDS: "11111111"         # who may answer a card
+  TELEGRAM_MENU: simple                            # the short command menu
+
+projects:
+  cart-antigravity:
+    # Where you copied this sample to — not inside the Halyard checkout.
+    path: ~/halyard-samples/cart-antigravity
+    commands:
+      test-fast: python3 -m unittest -q
+    # Inspections CANNOT run on Gemini / Antigravity: Halyard refuses every
+    # unattended turn on `gemini-*` models (inspections, commit messages,
+    # compaction records and upkeep jobs). Use Claude or Codex (GPT) models
+    # here instead. If you only have Claude Code installed, set
+    # `over-engineering` to `sonnet` (or omit `model:` to use the default).
+    inspections:
+      test-reliability:
+        file: inspections/test-reliability.md
+        model: opus
+        effort: high
+      over-engineering:
+        file: inspections/over-engineering.md
+        model: gpt-6.1-sol
+        effort: high
+    # Manual transitions triggered with `/transition`. Do not add a `workflows:`
+    # block targeting Antigravity agents: Halyard refuses automated workflows on
+    # Antigravity by design.
+    transitions:
+      develop:
+        prompt: transitions/develop.md
+        to: driver
+      developed:
+        prompt: transitions/developed.md
+        commands: [test-fast]
+        to: navigator
+      # Runs the tests locally, runs both inspections on Claude and Codex (GPT),
+      # then delivers the combined report to the Antigravity navigator via the
+      # official Halyard sidecar.
+      close:
+        prompt: transitions/close.md
+        commands: [test-fast]
+        inspect: [test-reliability, over-engineering]
+        to: navigator
+    agents:
+      # Both seats use Antigravity Desktop here. You can also mix runtimes —
+      # for example a Claude Code navigator with an Antigravity driver — while
+      # keeping all inspections on Claude or Codex.
+      #
+      # Session names must match the titles you gave the conversations in the
+      # Antigravity Desktop app (not the `agy` CLI, which uses a separate store).
+      cart-gnav:
+        runtime: antigravity
+        session: cart-antigravity-nav
+        role: navigator
+        chat: "-1001234567890"
+      cart-gdrv:
+        runtime: antigravity
+        session: cart-antigravity-drv
+        role: driver
+        chat: "-1002234567890"
+
+prompts:
+  # `/sample_11` in the navigator's group asks it for a plan: the text of
+  # PROMPT.md.
+  sample_11: >-
+    Read `TASK.md`. Do not change any file yourself: write a short plan for the
+    driver who will make the change — what to change, in order. Keep it under
+    ten lines.

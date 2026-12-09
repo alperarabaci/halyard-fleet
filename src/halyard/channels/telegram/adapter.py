@@ -617,6 +617,7 @@ class _SeatDelivery:
             self._chat_id,
             self._thread_id,
             landing=self._landing,
+            preserve_on_failure=self._landing is None,
         )
 
 
@@ -2078,6 +2079,7 @@ class TelegramChannel:
         replied: str = "",
         anchor_id: int | None = None,
         landing: _Landing | None = None,
+        preserve_on_failure: bool = False,
     ) -> None:
         """Send a message to a seat by name, from anywhere.
 
@@ -2164,7 +2166,12 @@ class TelegramChannel:
                 )
                 await self._say(head + marker + html.escape(chunk), destination, destination_thread)
         await self._forward_to_session(
-            text, actor, destination, destination_thread, landing=landing
+            text,
+            actor,
+            destination,
+            destination_thread,
+            landing=landing,
+            preserve_on_failure=preserve_on_failure and destination == chat_id,
         )
 
     def _detach(self, work, what: str) -> None:
@@ -5829,6 +5836,7 @@ class TelegramChannel:
         chat_id: str,
         thread_id: int | None = None,
         landing: _Landing | None = None,
+        preserve_on_failure: bool = False,
     ) -> None:
         """Put a typed message into the session that chat belongs to.
 
@@ -5920,7 +5928,17 @@ class TelegramChannel:
         self._worked_with(seat)
         if seat is not None:
             self._sent_to[seat.label] = found.session_id
-        task = asyncio.create_task(self._deliver(found, text, actor, chat_id, thread_id, landing))
+        task = asyncio.create_task(
+            self._deliver(
+                found,
+                text,
+                actor,
+                chat_id,
+                thread_id,
+                landing,
+                preserve_on_failure=preserve_on_failure,
+            )
+        )
         # Held so the loop does not drop the only reference and cancel it.
         self._sending.add(task)
         task.add_done_callback(self._sending.discard)
@@ -6143,6 +6161,7 @@ class TelegramChannel:
         chat_id: str | None = None,
         thread_id: int | None = None,
         landing: _Landing | None = None,
+        preserve_on_failure: bool = False,
     ) -> None:
         session_id, project, cwd = session.session_id, session.project, session.cwd
         runtime = getattr(session.runner, "id", "?")
@@ -6245,10 +6264,18 @@ class TelegramChannel:
             )
             await self._say(
                 f"⚠️ That did not reach <b>{html.escape(str(session_id))}</b> "
-                f"({html.escape(str(runtime))}).{detail}",
+                f"({html.escape(str(runtime))}).{detail}"
+                + (
+                    "\n\nThe prepared text, to paste in:"
+                    if preserve_on_failure and text.strip()
+                    else ""
+                ),
                 chat_id,
                 thread_id,
             )
+            if preserve_on_failure and text.strip():
+                for chunk in cards.split_for_telegram(text):
+                    await self._say(html.escape(chunk), chat_id, thread_id)
             if landing is not None:
                 await landing.missed(_last_line(because) or "nothing was printed")
 

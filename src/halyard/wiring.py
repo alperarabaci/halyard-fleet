@@ -417,13 +417,36 @@ def _by_itself(directory: Path, runtime: RuntimeSpec, doing) -> tuple[int, int]:
     return failed, changed
 
 
+def _run_helper(runtime: RuntimeSpec, doing) -> tuple[int, int]:
+    """Run a runtime's machine-level helper install/uninstall hook."""
+    failed = changed = 0
+    for level, text in doing(BRIDGE_DIR):
+        if level == "fail":
+            failed = 1
+        if level == "ok":
+            changed += 1
+        print(f"  {runtime.name}: {text}" if level else f"    {text}")
+    return failed, changed
+
+
 def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
     """Add one runtime's hooks, keeping everything already in its file."""
     if runtime.installs_itself():
         failed, _ = _by_itself(directory, runtime, runtime.install)
-        return failed
+        if failed:
+            return failed
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
+        return 0
     if runtime.hooks.dialect == "named":
-        return _wire_antigravity(directory, runtime)
+        failed = _wire_antigravity(directory, runtime)
+        if failed:
+            return failed
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
+        return 0
     path = settings_path(directory, runtime)
     config = _load(path)
     hooks = config.setdefault("hooks", {})
@@ -490,6 +513,9 @@ def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
 
     if not added:
         print(f"  {runtime.name}: already wired ({path})")
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
         return 0
 
     backup = _back_up(path)
@@ -503,6 +529,9 @@ def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
         # module exists to prevent, and "nothing was reported" is not the
         # same reassurance as "your permissions are still there".
         print(f"    left untouched in that file: {', '.join(kept)}")
+    if runtime.install_helper is not None:
+        helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+        return helper_failed
     return 0
 
 
@@ -568,15 +597,25 @@ def wire(directory: Path, runtimes: tuple[RuntimeSpec, ...] | None = None) -> in
     return 0
 
 
-def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
+def _unwire_one(directory: Path, runtime: RuntimeSpec, *, explicit: bool = False) -> int:
     """Remove only this install's hooks, and nothing else."""
     if runtime.installs_itself():
         _, changed = _by_itself(directory, runtime, runtime.uninstall)
+        if runtime.uninstall_helper is not None and (changed or explicit):
+            _, helper_changed = _run_helper(runtime, runtime.uninstall_helper)
+            changed += helper_changed
         return 1 if changed else 0
     if runtime.hooks.dialect == "named":
-        return _unwire_antigravity(directory, runtime)
+        touched = _unwire_antigravity(directory, runtime)
+        if runtime.uninstall_helper is not None and (touched or explicit):
+            _, helper_changed = _run_helper(runtime, runtime.uninstall_helper)
+            touched = 1 if (touched or helper_changed) else 0
+        return touched
     path = settings_path(directory, runtime)
     if not path.exists():
+        if runtime.uninstall_helper is not None and explicit:
+            _, helper_changed = _run_helper(runtime, runtime.uninstall_helper)
+            return 1 if helper_changed else 0
         return 0
 
     config = _load(path)
@@ -600,6 +639,9 @@ def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
         config.pop("hooks", None)
 
     if not removed:
+        if runtime.uninstall_helper is not None and explicit:
+            _, helper_changed = _run_helper(runtime, runtime.uninstall_helper)
+            return 1 if helper_changed else 0
         return 0
 
     backup = _back_up(path)
@@ -610,6 +652,8 @@ def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
     kept = sorted(k for k in config if k != "hooks")
     if kept:
         print(f"    left untouched in that file: {', '.join(kept)}")
+    if runtime.uninstall_helper is not None:
+        _run_helper(runtime, runtime.uninstall_helper)
     return 1
 
 
@@ -620,8 +664,9 @@ def unwire(directory: Path, runtimes: tuple[RuntimeSpec, ...] | None = None) -> 
     after a CLI was removed still points at a bridge, and the next person to
     install that CLI inherits a gate they never asked for.
     """
+    explicit = runtimes is not None
     chosen = runtimes if runtimes is not None else tuple(registry.discover().values())
-    touched = sum(_unwire_one(directory, runtime) for runtime in chosen)
+    touched = sum(_unwire_one(directory, runtime, explicit=explicit) for runtime in chosen)
     if not touched:
         print(f"Nothing of this Halyard install is wired into {project_root(directory)}")
         return 0

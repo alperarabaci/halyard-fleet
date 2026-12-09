@@ -118,3 +118,16 @@ def load(name: str, directory: Path | None = None) -> Job:
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from None
     return jobs.get(name, Job(name))
+
+
+def load_all(directory: Path | None = None) -> list[Job]:
+    """Every upkeep job named in the configuration, or empty if unset/unreadable."""
+    from halyard.core.config_file import find_config
+
+    path = find_config(directory)
+    if path is None:
+        return []
+    try:
+        return list(from_yaml(path.read_text(encoding="utf-8"), base=path.parent).values())
+    except (OSError, ValueError):
+        return []
