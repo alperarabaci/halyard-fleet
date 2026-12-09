@@ -36,6 +36,14 @@ WIRING = (
     ("Stop", None, "relay.py", 15),
 )
 
+
+def _wiring_for(runtime: RuntimeSpec) -> tuple:
+    """What this runtime is wired with: the gate unless it keeps its own
+    approvals (`Hooks.gate`), the relay, and its own `hooks.extra`."""
+    shared = WIRING if runtime.hooks.gate else tuple(e for e in WIRING if e[0] != "PreToolUse")
+    return shared + runtime.hooks.extra
+
+
 #: The top-level key a `named`-dialect file gets its hooks under.
 #:
 #: Antigravity's document is not `{"hooks": {...}}` like the other two: each
@@ -256,6 +264,30 @@ def named_handlers(document: dict, event: str, grouped: tuple[str, ...]) -> list
     return [entry for entry in entries if isinstance(entry, dict)]
 
 
+def _drop_named_unwired(document: dict, grouped: tuple[str, ...], wired: set[str]) -> list[str]:
+    """Take this install's handlers out of every event this runtime is no longer
+    wired for, leaving anybody else's: a gate it now keeps for itself, a hook
+    whose script is gone. The events any were taken from."""
+    taken = []
+    for event in [e for e in list(document) if e not in wired and isinstance(document[e], list)]:
+        entries = document[event]
+        before = len(named_handlers(document, event, grouped))
+        if event in grouped:
+            for group in entries:
+                if isinstance(group, dict):
+                    group["hooks"] = [
+                        h for h in group.get("hooks") or [] if not _is_ours(h.get("command"))
+                    ]
+            entries[:] = [g for g in entries if isinstance(g, dict) and g.get("hooks")]
+        else:
+            entries[:] = [h for h in entries if not _is_ours((h or {}).get("command"))]
+        if len(named_handlers(document, event, grouped)) < before:
+            taken.append(event)
+        if not entries:
+            del document[event]
+    return taken
+
+
 def _wire_antigravity(directory: Path, runtime: RuntimeSpec) -> int:
     """Add the gate to `.agents/hooks.json`, in Antigravity's own shape."""
     path = settings_path(directory, runtime)
@@ -265,7 +297,12 @@ def _wire_antigravity(directory: Path, runtime: RuntimeSpec) -> int:
         raise SystemExit(f"halyard: {path} has a {HOOK_NAME!r} that is not an object.")
 
     added = []
-    for event, _matcher, script_name, timeout in WIRING + runtime.hooks.extra:
+    wired = {event for event, *_ in _wiring_for(runtime)}
+    for event in _drop_named_unwired(document, runtime.hooks.grouped, wired):
+        # Put there by an older release: a gate the desktop app asks again
+        # behind anyway, or a hook whose script this install no longer has.
+        added.append(f"{event} (taken off: no longer wired)")
+    for event, _matcher, script_name, timeout in _wiring_for(runtime):
         script = BRIDGE_DIR / script_name
         if not script.exists():
             print(f"halyard: {script} is missing from this install")
@@ -392,7 +429,7 @@ def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
     hooks = config.setdefault("hooks", {})
 
     added = []
-    runtime_wiring = WIRING + runtime.hooks.extra
+    runtime_wiring = _wiring_for(runtime)
     for event, matcher, script_name, timeout in runtime_wiring:
         script = BRIDGE_DIR / script_name
         if not script.exists():

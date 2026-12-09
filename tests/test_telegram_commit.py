@@ -327,6 +327,24 @@ async def test_a_gpt_default_model_writes_the_message_on_codex(wired) -> None:
     assert runner.asked == []
 
 
+async def test_a_gemini_commit_model_writes_no_message_on_antigravity(wired) -> None:
+    """Google suspends accounts over automated use of Antigravity: a runner
+    there that could take the turn is not given it, and nothing else is
+    either — the commit keeps the reference computed from the branch."""
+    from halyard.core.config_file import ModelChoice
+
+    channel, _, runner, repo = wired
+    antigravity = FakeRunner()
+    channel._runners["antigravity"] = antigravity
+    channel._commit_model = ModelChoice("gemini-3-flash", "low")
+    wrote(repo, "loader.py", "x = 1\n")
+
+    await deliver(channel, typed("/commit"))
+
+    assert antigravity.asked == []
+    assert runner.asked == []
+
+
 async def test_commit_override_selects_its_runtime_without_changing_other_choices(wired):
     from halyard.core.config_file import ModelChoice
 

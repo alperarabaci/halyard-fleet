@@ -246,6 +246,11 @@ class Workflows:
     #: navigator. Said rather than refused: it may be meant, and the step still
     #: goes where it says. See `_astray`.
     astray: tuple[str, ...] = ()
+    #: Workflows left out because a step of theirs can only go to an agent on a
+    #: runtime Halyard puts no work to by itself, a sentence each. Refused
+    #: rather than said: a run would be Halyard driving that runtime
+    #: unattended. See `RuntimeSpec.refuses_unattended`.
+    refused: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -741,6 +746,13 @@ def _workflows_from(
         flows[name] = tuple(wanted)
         if stretch is not None:
             stretches[name] = stretch
+    unattended = _unattended(steps, transitions, seats)
+    refused = []
+    for name, wanted in list(flows.items()):
+        if barred := [step for step in wanted if step in unattended]:
+            del flows[name]
+            stretches.pop(name, None)
+            refused.append(f"workflow {name} is not loaded: {unattended[barred[0]]}")
     return Workflows(
         steps=steps,
         decisions=_decisions_from(project, value.get("decisions")),
@@ -748,7 +760,45 @@ def _workflows_from(
         stretches=stretches,
         phases=_phases_from(project, value.get("phases")),
         astray=_astray(steps, transitions, seats),
+        refused=tuple(refused),
     )
+
+
+def _unattended(
+    steps: dict[str, Step], transitions: dict[str, Transition], seats: list[Seat]
+) -> dict[str, str]:
+    """Steps that can only go to agents Halyard puts no work to by itself, each
+    with a sentence saying so.
+
+    Where a step goes is its own `seat:`, else its transition's `to:`, else any
+    of the project's agents. Only a step every one of whose agents refuses is
+    here: one that might go elsewhere is stopped when a run sends it, if it is
+    about to go to one that refuses — see the channel's delivery.
+    """
+    from halyard.agents import registry
+
+    labels = {seat.label: seat for seat in seats}
+    found: dict[str, str] = {}
+    for step in steps.values():
+        transition = transitions.get(step.transition)
+        wanted = (step.seat or (transition.to if transition else None) or "").strip()
+        if wanted in labels:
+            candidates = [labels[wanted]]
+        elif wanted:
+            candidates = [s for s in seats if s.role is not None and s.role.value == wanted.lower()]
+        else:
+            candidates = list(seats)
+        whys = {registry.refuses_unattended(seat.runtime) for seat in candidates}
+        if candidates and "" not in whys:
+            names = ", ".join(seat.label for seat in candidates)
+            runtimes = ", ".join(
+                sorted({registry.get(seat.runtime).human for seat in candidates})  # type: ignore[union-attr]
+            )
+            found[step.name] = (
+                f"its step {step.name} goes to {names}, on {runtimes}, and "
+                f"{' / '.join(sorted(whys))}"
+            )
+    return found
 
 
 def _astray(

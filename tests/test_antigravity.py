@@ -86,208 +86,45 @@ def test_the_directory_is_left_unset(tmp_path: Path) -> None:
     assert find_session("seat", root=root).cwd is None
 
 
-# --- what can be chosen ------------------------------------------------------
+# --- what Halyard sends it: nothing ------------------------------------------
 
 
-def test_three_model_tiers_and_no_effort() -> None:
-    """Antigravity takes `--model=<flash_lite|flash|pro>` and has no effort
-    setting. The empty set is reported rather than omitted, so `/options` says
-    so instead of leaving somebody wondering why `/effort` does nothing."""
+def test_nothing_can_be_chosen() -> None:
+    """A model or an effort would apply to messages that are never sent. The
+    empty sets are reported rather than omitted, so `/options` says so."""
     options = AntigravityRunner().options()
 
-    assert options["model"][0] == ("flash_lite", "flash", "pro")
+    assert options["model"][0] == ()
     assert options["effort"][0] == ()
 
 
-def test_setting_an_effort_is_accepted_and_ignored() -> None:
-    """Raising would break a channel that offers one command per runtime."""
+async def test_a_message_is_never_sent_and_the_runner_says_why(monkeypatch) -> None:
+    """Antigravity 2.38.0 keeps the token its conversations are reached with
+    off every command line. Nothing is run to try: not `agentapi`, not `ps`."""
+    ran = []
+
+    async def no_process(*arguments, **_):
+        ran.append(arguments)
+        raise AssertionError("nothing should be run")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_process)
     runner = AntigravityRunner()
 
-    runner.set_effort("abc", "high")
-
-    assert runner.preferences("abc")[1] is None
-
-
-# --- delivery ----------------------------------------------------------------
+    assert await runner.send("abc", "build it") is False
+    assert ran == []
+    assert "paste it into the app" in runner.last_error("abc")
+    assert runner.busy("abc") is False
 
 
-class FakeProcess:
-    returncode = 0
+def test_the_runtime_says_it_takes_no_messages() -> None:
+    from halyard.agents import registry
 
-    def __init__(self, stdout: bytes = b"{}") -> None:
-        self._stdout = stdout
+    spec = registry.get("antigravity")
 
-    async def communicate(self) -> tuple[bytes, bytes]:
-        return self._stdout, b""
-
-
-def spying(monkeypatch, stdout: bytes = b"{}") -> list[dict]:
-    calls: list[dict] = []
-
-    async def fake_exec(*arguments, **kwargs):
-        calls.append({"argv": list(arguments), "env": kwargs.get("env") or {}})
-        return FakeProcess(stdout)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    return calls
-
-
-def runner_with_endpoint(monkeypatch, endpoints=(("127.0.0.1:60762", "tok"),)):
-    made = AntigravityRunner()
-    # A real executable, because the runner resolves its path when it needs
-    # it and a configured path that is not there is correctly no path at all.
-    # The macOS bundle path this used to name does not exist on CI.
-    made._configured = "/bin/sh"
-    monkeypatch.setattr(
-        "halyard.agents.antigravity.runner.language_server_endpoints", lambda: list(endpoints)
-    )
-    return made
-
-
-async def test_what_goes_out_is_a_wake_and_not_the_message(monkeypatch) -> None:
-    """`agentapi send-message` can only file a SYSTEM_MESSAGE.
-
-    Measured: `--title`, its one flag, leaves `sender=system` untouched, so
-    anything sent this way arrives under a "Message from System" header with
-    Antigravity's own sentence saying the user did not send it. The person's
-    words go by `injectSteps` instead; this call only starts a turn.
-    """
-    calls = spying(monkeypatch)
-
-    assert await runner_with_endpoint(monkeypatch).send("abc", "carry on") is True
-
-    argv = calls[0]["argv"]
-    assert argv[1:3] == ["agentapi", "send-message"]
-    assert argv[-2] == "abc"
-    assert "carry on" not in argv[-1], "the message must not go out as a system message"
-
-
-async def test_a_message_is_said_to_start_as_its_wake_goes(monkeypatch) -> None:
-    calls = spying(monkeypatch)
-    told: list[tuple[str, int]] = []
-
-    sent = await runner_with_endpoint(monkeypatch).send(
-        "abc", "carry on", started=lambda s: told.append((s, len(calls)))
-    )
-
-    assert sent is True
-    assert told == [("abc", 0)]
-
-
-async def test_a_message_called_back_as_it_goes_wakes_nothing_and_is_not_kept(
-    monkeypatch,
-) -> None:
-    """Left waiting to be collected, it would go into whatever turn came next."""
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    async def called_back(_session_id: str) -> bool:
-        return False
-
-    assert await runner.send("abc", "carry on", started=called_back) is False
-    assert calls == []
-    assert runner.take_pending("abc") == []
-
-
-async def test_the_address_and_token_are_passed_as_environment(monkeypatch) -> None:
-    """Neither is published to a file; both come off the running process."""
-    calls = spying(monkeypatch)
-
-    await runner_with_endpoint(monkeypatch).send("abc", "carry on")
-
-    assert calls[0]["env"]["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:60762"
-    assert calls[0]["env"]["ANTIGRAVITY_CSRF_TOKEN"] == "tok"
-
-
-async def test_nothing_is_sent_when_the_application_is_not_running(monkeypatch) -> None:
-    """Unlike the other two runtimes there is no CLI to fall back on, so this
-    is a knowable failure rather than a surprise."""
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch, endpoints=())
-
-    assert await runner.send("abc", "carry on") is False
-    assert calls == []
-
-
-async def test_an_error_inside_a_zero_exit_is_still_a_failure(monkeypatch) -> None:
-    """agentapi answers with an error in the body often enough that the exit
-    code alone is not the answer."""
-    spying(monkeypatch, stdout=b'{"error": "rpc error: Unauthenticated"}')
-
-    assert await runner_with_endpoint(monkeypatch).send("abc", "carry on") is False
-
-
-async def test_each_candidate_port_is_tried(monkeypatch) -> None:
-    """It listens on several and only one speaks gRPC. Which one is not
-    predictable, so they are tried rather than guessed."""
-    attempts: list[str] = []
-
-    async def fake_exec(*arguments, **kwargs):
-        address = (kwargs.get("env") or {})["ANTIGRAVITY_LS_ADDRESS"]
-        attempts.append(address)
-        return FakeProcess(b"{}" if address == "127.0.0.1:60762" else b'{"error": "preface"}')
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    runner = runner_with_endpoint(
-        monkeypatch, endpoints=(("127.0.0.1:60761", "t"), ("127.0.0.1:60762", "t"))
-    )
-
-    assert await runner.send("abc", "carry on") is True
-    assert attempts == ["127.0.0.1:60761", "127.0.0.1:60762"]
-    # And the one that worked is tried first next time.
-    assert runner._endpoint == ("127.0.0.1:60762", "t")
-
-
-# --- the two stores ----------------------------------------------------------
-
-
-def two_stores(monkeypatch, tmp_path: Path, app: str, cli: str) -> None:
-    """A machine with both Antigravities on it, each owning one conversation.
-
-    They share nothing — not a directory, not a database, not a listing. This
-    is why a conversation started in `agy` never appears in the application.
-    """
-    antigravity_home(tmp_path / "app", {app: "in-the-app"})
-    antigravity_home(tmp_path / "cli", {cli: "in-the-cli"})
-    monkeypatch.setattr("halyard.agents.antigravity.sessions.APP_HOME", tmp_path / "app")
-    monkeypatch.setattr("halyard.agents.antigravity.sessions.CLI_HOME", tmp_path / "cli")
-
-
-async def test_a_conversation_the_cli_owns_is_refused(monkeypatch, tmp_path: Path) -> None:
-    """Refused rather than attempted, because the attempt would look like it worked.
-
-    `agy --help` calls `--conversation <id>` "Resume a previous conversation by
-    ID". Measured three times, it is not: it starts a *new* conversation seeded
-    with a summary of the one named. The database is the proof — the referenced
-    conversation kept its 13 steps and never saw the text, the new one recorded
-    4, and `parent_references` was empty in both.
-
-    So sending would exit 0 while the text was answered in a conversation
-    nobody is watching, and the seat somebody is watching would sit there
-    looking idle. A visible failure is the better of the two.
-    """
-    two_stores(monkeypatch, tmp_path, app="app-conversation", cli="cli-conversation")
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    assert await runner.send("cli-conversation", "carry on") is False
-    assert calls == [], "nothing may be run for a conversation that cannot be resumed"
-
-
-async def test_a_conversation_the_application_owns_is_still_delivered(
-    monkeypatch, tmp_path: Path
-) -> None:
-    """The refusal above is about one store, not about Antigravity.
-
-    Asserted beside it because a guard that turns out to reject everything
-    passes its own test perfectly well.
-    """
-    two_stores(monkeypatch, tmp_path, app="app-conversation", cli="cli-conversation")
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    assert await runner.send("app-conversation", "carry on") is True
-    assert calls[0]["argv"][1:3] == ["agentapi", "send-message"]
+    assert spec is not None
+    assert "paste it into the app" in spec.takes_no_messages
+    assert spec.hooks.gate is False
+    assert spec.hooks.extra == ()
 
 
 # --- the bridge --------------------------------------------------------------
@@ -364,55 +201,6 @@ def test_each_runtime_gets_its_own_dialect_and_only_its_own(
     answer = json.loads(buffer.getvalue())
     assert expected_key in answer
     assert forbidden_key not in answer
-
-
-# --- who a message looks like it came from ------------------------------------
-
-
-async def test_the_message_waits_to_be_collected(monkeypatch) -> None:
-    """It is held for the `PreInvocation` hook, which can inject a user turn."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    await runner.send("abc", "uyudun mu?")
-
-    assert runner.take_pending("abc") == ["uyudun mu?"]
-
-
-async def test_a_collected_message_is_not_handed_over_twice(monkeypatch) -> None:
-    """`PreInvocation` fires before *every* model call, so a queue that was not
-    emptied by the reader would put one sentence into every step of the turn."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-    await runner.send("abc", "uyudun mu?")
-
-    runner.take_pending("abc")
-
-    assert runner.take_pending("abc") == []
-
-
-async def test_messages_are_collected_in_the_order_they_were_sent(monkeypatch) -> None:
-    """Two sent while the agent was busy are one turn's worth of context, and
-    read backwards they are a different conversation."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    await runner.send("abc", "first")
-    await runner.send("abc", "second")
-
-    assert runner.take_pending("abc") == ["first", "second"]
-
-
-async def test_a_message_that_could_not_wake_anything_is_dropped(monkeypatch) -> None:
-    """Nothing woke, so nothing will come and collect it.
-
-    Left queued, it would be injected into whatever turn happened next —
-    possibly hours later, about something else entirely.
-    """
-    runner = runner_with_endpoint(monkeypatch, endpoints=())
-
-    assert await runner.send("abc", "carry on") is False
-    assert runner.take_pending("abc") == []
 
 
 # --- an approval that actually approves --------------------------------------

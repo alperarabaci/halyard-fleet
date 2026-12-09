@@ -413,6 +413,15 @@ def _one_shot_efforts(settings, projects) -> list[str]:
     ]
 
 
+def _refused(settings, projects) -> list[str]:
+    """What will not run because it would put work, by itself, to a runtime
+    that refuses it: a fault to fix, though Halyard serves on without it. See
+    `halyard.unattended`."""
+    from halyard import unattended
+
+    return [f"{FAIL}{sentence}" for sentence in unattended.refusals(settings, projects)]
+
+
 def _one_shot_models(settings, projects) -> tuple[list[str], int]:
     """Each model Halyard's own turns name that a runtime other than the
     default claims, and whether that runtime can run it here, at the effort
@@ -587,7 +596,12 @@ def _check_gated_project(label: str, ref, seat, directory: str) -> tuple[list[st
     present = [f for f in settings_files if f.exists()]
     if not present:
         where = spec.hooks.settings if spec else "a hooks file"
-        lines.append(f"{FAIL}        no {where} — nothing is gating this project")
+        lacking = (
+            "its replies will not reach the channel"
+            if spec is not None and not spec.hooks.gate
+            else "nothing is gating this project"
+        )
+        lines.append(f"{FAIL}        no {where} — {lacking}")
         lines.append(f"                halyard wire {project_dir}")
         return lines, 1
 
@@ -623,7 +637,15 @@ def _check_gated_project(label: str, ref, seat, directory: str) -> tuple[list[st
                 note = "  (a different Halyard install)" if elsewhere else ""
                 lines.append(f"{OK}        {event} → {path.name}{note}")
 
-    if "PreToolUse" not in seen_events:
+    if spec is not None and not spec.hooks.gate:
+        # Its approvals are its own, by design: no gate is the right state,
+        # and one an older release wired is a second prompt for every call.
+        if "PreToolUse" in seen_events:
+            lines.append(f"{WARN}        a PreToolUse gate is wired, which {spec.human} asks")
+            lines.append("                again for anyway — `halyard wire` takes it off")
+        else:
+            lines.append(f"{OK}        approvals stay in {spec.human}'s own prompts")
+    elif "PreToolUse" not in seen_events:
         problems += 1
         lines.append(f"{FAIL}        no PreToolUse hook — approvals will never be asked for")
     if "Stop" not in seen_events:
@@ -973,6 +995,9 @@ def run() -> int:
         said, failed = _one_shot_models(settings, described)
         problems += failed
         for line in said:
+            print(line)
+        for line in _refused(settings, described):
+            problems += 1
             print(line)
     for line in _runs(settings if settings_ok else None, described):
         print(line)

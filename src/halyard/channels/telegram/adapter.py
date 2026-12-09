@@ -2138,6 +2138,8 @@ class TelegramChannel:
                 await landing.missed(f"no agent is called {label}")
             return
 
+        if await self._refused_by(seat, landing, chat_id, thread_id, shown=text):
+            return
         destination, destination_thread = parse_destination(seat.chat) or (chat_id, thread_id)
         # Said in both places on purpose. The person sending it is not looking
         # at the seat they sent it to, and the seat's own chat should not
@@ -3712,8 +3714,13 @@ class TelegramChannel:
 
         chosen = found.inspection_models.get(name, ModelChoice()).over(self._inspection_model)
         if self._one_shot_for(chosen.model) is None:
+            from halyard.agents import registry
+
+            refused = registry.unattended_refusal(chosen.model)
             await self._say(
-                f"No runtime here can take a turn on <b>{html.escape(str(chosen.model))}</b>.",
+                f"🚫 {html.escape(refused)}."
+                if refused
+                else f"No runtime here can take a turn on <b>{html.escape(str(chosen.model))}</b>.",
                 chat_id,
                 thread_id,
             )
@@ -3868,11 +3875,15 @@ class TelegramChannel:
         all, and Codex refuses it. Now the model says which runtime it belongs
         to — `gpt-5.6-terra` is Codex's — so a report from any agent is
         inspected, and a message written, on the runtime that model runs on.
-        See `registry.for_model`.
+        See `registry.for_model`. None too for a model whose runtime Halyard
+        puts no work to by itself, whatever its runner could do: see
+        `RuntimeSpec.refuses_unattended`.
         """
         from halyard.agents import registry
 
         runtime = registry.for_model(model)
+        if registry.refuses_unattended(runtime):
+            return None
         runner = self._runners.get(runtime) or (
             self._runner if runtime == registry.DEFAULT else None
         )
@@ -5764,6 +5775,53 @@ class TelegramChannel:
             return f"the {seat.label} agent's session could not be found — /status says more."
         return None
 
+    async def _refused_by(
+        self,
+        seat: Seat,
+        landing: _Landing | None,
+        chat_id: str,
+        thread_id: int | None,
+        *,
+        shown: str = "",
+    ) -> bool:
+        """Whether this seat's runtime takes nothing from here, said if so.
+
+        A workflow's step is Halyard sending by itself, which a runtime that
+        refuses unattended work is never given — the workflow is not loaded
+        when every agent a step could go to is one, and this is for a step that
+        could have gone elsewhere. A runtime Halyard sends nothing to is said
+        rather than tried, so the person knows to paste it in themselves:
+        `shown`, a transition's text, is put here to copy from.
+        """
+        from halyard.agents import registry
+
+        spec = registry.get(seat.runtime)
+        if spec is None:
+            return False
+        name = html.escape(seat.label)
+        if landing is not None and spec.refuses_unattended:
+            await self._say(
+                f"🚫 Nothing was sent to <b>{name}</b>: a workflow step sends on its own, "
+                f"and {html.escape(spec.refuses_unattended)}.",
+                chat_id,
+                thread_id,
+            )
+            await landing.missed(f"{seat.label} takes no work from a workflow")
+            return True
+        if not spec.takes_no_messages:
+            return False
+        await self._say(
+            f"📋 Nothing was sent to <b>{name}</b>: {html.escape(spec.takes_no_messages)}."
+            + ("\n\nThe text, to paste in:" if shown else ""),
+            chat_id,
+            thread_id,
+        )
+        for chunk in cards.split_for_telegram(shown) if shown else []:
+            await self._say(html.escape(chunk), chat_id, thread_id)
+        if landing is not None:
+            await landing.missed(f"{seat.label} takes no messages from Halyard")
+        return True
+
     async def _forward_to_session(
         self,
         text: str,
@@ -5796,6 +5854,10 @@ class TelegramChannel:
             )
             if landing is not None:
                 await landing.missed("this control plane cannot send messages into a session")
+            return
+
+        seat = self._seat_for_chat(chat_id)
+        if seat is not None and await self._refused_by(seat, landing, chat_id, thread_id):
             return
 
         found = await self._session_for(chat_id)

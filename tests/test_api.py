@@ -307,62 +307,6 @@ async def test_a_paused_gate_answers_defer(allowing) -> None:
     assert body["request_id"] is None
 
 
-# --- handing a queued message to the PreInvocation hook -----------------------
-
-
-async def test_a_queued_message_is_handed_over_as_a_user_turn(tmp_path: Path) -> None:
-    """The only way text enters an Antigravity conversation as a turn the
-    person typed. `agentapi send-message` can file a SYSTEM_MESSAGE and
-    nothing else, and the hook that fires before each model call is the one
-    that can answer with `injectSteps`.
-    """
-    from halyard.api.app import create_app
-
-    app = create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
-    runner = app.state.runners["antigravity"]
-    runner._pending["conv-1"].append("uyudun mu?")
-
-    async with await client_for(app) as client:
-        answer = await client.post(
-            "/v1/inject", json={"session_id": "conv-1", "agent_id": "antigravity"}
-        )
-
-    assert answer.json()["injectSteps"] == [{"userMessage": "uyudun mu?"}]
-
-
-async def test_nothing_queued_is_answered_with_nothing(tmp_path: Path) -> None:
-    """Every invocation in every Antigravity session pays this round trip, so
-    the empty answer is the common one and has to be cheap and quiet."""
-    from halyard.api.app import create_app
-
-    app = create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
-
-    async with await client_for(app) as client:
-        answer = await client.post(
-            "/v1/inject", json={"session_id": "conv-1", "agent_id": "antigravity"}
-        )
-
-    assert answer.status_code == 200
-    assert answer.json()["injectSteps"] == []
-
-
-async def test_a_runtime_with_no_queue_is_answered_rather_than_refused(tmp_path: Path) -> None:
-    """Claude Code and Codex deliver a real user turn directly and queue
-    nothing. An error here would be a failure logged on every turn for a
-    runtime that was never involved."""
-    from halyard.api.app import create_app
-
-    app = create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
-
-    async with await client_for(app) as client:
-        answer = await client.post(
-            "/v1/inject", json={"session_id": "s", "agent_id": "claude-code"}
-        )
-
-    assert answer.status_code == 200
-    assert answer.json()["injectSteps"] == []
-
-
 QUESTION_BODY = {
     "session_id": "session-1",
     "question": "Which color?",
@@ -630,3 +574,38 @@ async def test_a_log_level_it_does_not_take_starts_the_service_and_is_said(
     assert settings.log_level == "INFO"
     assert "HALYARD_LOG_LEVEL is 'DEBUGG'" in caplog.text
     assert said == [f"⚠️ {settings.ignored[0]}"]
+
+
+async def test_a_gemini_model_for_halyard_s_own_turns_starts_the_service_and_is_said(
+    tmp_path: Path, caplog
+) -> None:
+    """Refused, not obeyed and not stopped for: Halyard serves on, so the gate
+    stays up, and the person who can change the line is told on the phone."""
+    import logging
+
+    from halyard.api.app import create_app
+
+    settings = Settings(
+        HALYARD_CHANNEL=ChannelKind.STUB_ALLOW.value,
+        HALYARD_DB_PATH=str(tmp_path / "halyard.db"),
+        HALYARD_AUDIT_LOG=str(tmp_path / "audit.jsonl"),
+        HALYARD_INSPECTION_MODEL="gemini-3-pro",
+        CLAUDE_PROJECT_NAME="alpha-engine",
+        _env_file=None,
+    )
+    caplog.set_level(logging.WARNING, logger="halyard.api.app")
+
+    app = create_app(settings)
+    said: list[str] = []
+
+    async def heard(session_id, text, role=None, **_):
+        said.append(text)
+
+    app.state.channel.send_message = heard
+    async with LifespanManager(app):
+        pass
+
+    [sentence] = said
+    assert sentence.startswith("⚠️ HALYARD_INSPECTION_MODEL: gemini-3-pro runs on Antigravity")
+    assert "Those turns do not run" in sentence
+    assert "Refused: HALYARD_INSPECTION_MODEL" in caplog.text

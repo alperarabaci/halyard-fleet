@@ -1177,6 +1177,64 @@ def test_a_step_sent_to_an_agent_of_another_role_is_said(tmp_path) -> None:
     )
 
 
+ANTIGRAVITY_WORKFLOW = """\
+projects:
+  alpha-engine:
+    path: {path}
+    transitions:
+      driver_develop: {{prompt: NOTES/transitions/develop.md, to: driver}}
+      review: {{prompt: NOTES/transitions/review.md, to: navigator}}
+    workflows:
+      steps:
+        develop_g: {{transition: driver_develop, agent: gdrv}}
+        develop_any: {{transition: driver_develop}}
+        review: {{}}
+      by_hand_named: [develop_g, review]
+      by_role: [develop_any, review]
+      reviews_only: [review]
+    agents:
+      cnav: {{runtime: claude-code, role: navigator}}
+      gdrv: {{runtime: antigravity, role: driver}}
+{more}
+"""
+
+
+def test_a_workflow_whose_step_can_only_go_to_antigravity_is_not_loaded(tmp_path) -> None:
+    """Google suspends accounts over automated use of Antigravity, and a run
+    sends its steps by itself. Named outright or by the role only it holds,
+    the step can only go there, so its workflow is left out and said."""
+    from halyard.core.config_file import projects_from_yaml
+
+    [project] = projects_from_yaml(ANTIGRAVITY_WORKFLOW.format(path=tmp_path, more=""))
+
+    assert list(project.workflows.flows) == ["reviews_only"]
+    refused = project.workflows.refused
+    assert len(refused) == 2
+    assert refused[0].startswith(
+        "workflow by_hand_named is not loaded: its step develop_g goes to gdrv, on Antigravity"
+    )
+    assert refused[1].startswith(
+        "workflow by_role is not loaded: its step develop_any goes to gdrv"
+    )
+    assert "automated use" in refused[0]
+
+
+def test_a_workflow_step_that_could_go_elsewhere_is_loaded(tmp_path) -> None:
+    """A second driver, on Claude Code: the role step is not Antigravity's
+    alone, so the workflow stays and a run is stopped only if it is about to
+    send there."""
+    from halyard.core.config_file import projects_from_yaml
+
+    [project] = projects_from_yaml(
+        ANTIGRAVITY_WORKFLOW.format(
+            path=tmp_path, more="      cdrv: {runtime: claude-code, role: driver}"
+        )
+    )
+
+    assert "by_role" in project.workflows.flows
+    assert "by_hand_named" not in project.workflows.flows
+
+
 def test_decisions_are_their_own_names_unless_a_project_renames_them(tmp_path) -> None:
     """Like a key written once standing for its own value: nothing to write
     for `forward`, `back` and `wait`, and any of them can be renamed."""

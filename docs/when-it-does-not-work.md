@@ -170,11 +170,18 @@ uv run halyard unwire .
 
 ## Antigravity asks twice
 
-Approve on your phone, and the desktop app asks again. This is why Antigravity
-is not in the supported list: a `run_command` that bypasses the sandbox is
-gated by something no hook can answer, and Antigravity ignores an override that
-tries — deliberately, because honouring one would let whoever controls the hook
-run unsandboxed code on the machine.
+Approve on your phone, and the desktop app asks again. A `run_command` that
+bypasses the sandbox is gated by something no hook can answer, and Antigravity
+ignores an override that tries — deliberately, because honouring one would let
+whoever controls the hook run unsandboxed code on the machine.
+
+So Halyard no longer gates Antigravity: its approvals stay in the app. If you
+still get a card for it, the project was wired by an older release; wire it
+again and the gate comes off:
+
+```bash
+uv run halyard wire .
+```
 
 The measurements are in [Antigravity notes](antigravity-payload-notes.md).
 

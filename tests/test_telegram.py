@@ -3226,7 +3226,9 @@ async def unreachable(tmp_path: Path, monkeypatch, *, says=(), raises=False):
             raise RuntimeError("the check itself broke")
         return list(says)
 
-    spec = SimpleNamespace(check_available=check_available)
+    spec = SimpleNamespace(
+        check_available=check_available, refuses_unattended="", takes_no_messages=""
+    )
     monkeypatch.setattr(runtimes, "get", lambda name: spec if name == "opencode" else None)
     return channel, api, asked
 
@@ -3379,3 +3381,78 @@ async def test_a_card_answered_at_the_desk_says_so_and_loses_its_buttons(setup) 
     [edit] = api.edits
     assert edit["text"].startswith("<b>✅ ALLOWED</b> by opencode, at the desk")
     assert edit["reply_markup"] is None
+
+
+# --- Antigravity takes no work from Halyard by itself -------------------------
+
+
+class _Waiting:
+    """What a workflow's step leaves waiting on its message."""
+
+    def __init__(self) -> None:
+        self.missed_because: list[str] = []
+
+    async def missed(self, reason: str) -> None:
+        self.missed_because.append(reason)
+
+
+async def test_a_workflow_step_is_not_sent_to_an_antigravity_agent(tmp_path: Path) -> None:
+    """Google suspends accounts over automated use of Antigravity, and a run
+    sends its steps by itself. The step is not sent, the chat is told why,
+    and the run hears it went nowhere."""
+    from halyard.core.seats import Seat
+
+    channel, api, runner, _ = await wired(tmp_path)
+    channel._seats = [Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER)]
+    waiting = _Waiting()
+
+    await channel._forward_to_session("develop it", "workflow", DRV_CHAT, None, landing=waiting)
+    await drain()
+
+    assert runner.sent == []
+    assert waiting.missed_because == ["gdrv takes no work from a workflow"]
+    said = api.sent[-1]["text"]
+    assert "Nothing was sent to <b>gdrv</b>: a workflow step sends on its own" in said
+
+
+async def test_a_message_typed_for_an_antigravity_agent_is_not_sent_and_says_why(
+    tmp_path: Path,
+) -> None:
+    """Halyard sends Antigravity nothing: said rather than tried, so the person
+    knows to paste it into the app."""
+    from halyard.core.seats import Seat
+
+    channel, api, runner, _ = await wired(tmp_path)
+    channel._seats = [Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER)]
+
+    await channel._forward_to_session("develop it", "tester", DRV_CHAT, None)
+    await drain()
+
+    assert runner.sent == []
+    said = api.sent[-1]["text"]
+    assert said.startswith("📋 Nothing was sent to <b>gdrv</b>:")
+    assert "paste it into the app" in said
+
+
+async def test_a_transition_run_towards_an_antigravity_agent_shows_its_text_to_paste(
+    tmp_path: Path,
+) -> None:
+    """Not "sent to" and then "nothing was sent": refused before anything says
+    it went, with the text where the person asked for it, to copy."""
+    from halyard.core.seats import Seat
+
+    channel, api, runner, _ = await wired(tmp_path)
+    channel._seats = [
+        Seat("nav", "claude-code", "session-nav", NAV_CHAT, Role.NAVIGATOR),
+        Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER),
+    ]
+
+    await channel._forward_to_seat("gdrv Build the loader.", "tester", NAV_CHAT, None)
+    await drain()
+
+    texts = [sent["text"] for sent in api.sent]
+    assert runner.sent == []
+    assert not any(text.startswith("→ sent to") for text in texts)
+    assert any("Nothing was sent to <b>gdrv</b>" in text for text in texts)
+    assert texts[-1] == "Build the loader."
+    assert all(sent["chat_id"] == NAV_CHAT for sent in api.sent)

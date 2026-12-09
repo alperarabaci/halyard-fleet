@@ -322,8 +322,14 @@ class Recorder:
             return False
         from halyard.agents import registry
 
-        runner = self._runners.get(registry.for_model(self._model))
-        if runner is None or not hasattr(runner, "ask") or seat.runtime != registry.DEFAULT:
+        runtime = registry.for_model(self._model)
+        runner = self._runners.get(runtime)
+        if (
+            runner is None
+            or not hasattr(runner, "ask")
+            or seat.runtime != registry.DEFAULT
+            or registry.refuses_unattended(runtime)
+        ):
             # Made for the default runtime's own seats, the ones whose
             # compaction Halyard hears of; a seat on another is left alone as it
             # was. Written by whichever runtime the record's model belongs to —
