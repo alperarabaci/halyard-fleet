@@ -60,6 +60,12 @@ def _away_from_the_real_configuration(
     nowhere = tmp_path_factory.mktemp("home")
     monkeypatch.setattr(zcode_sessions, "_home", lambda: nowhere)
 
+    # Nor write or read Antigravity's global sidecar/config directory in the
+    # developer's real home directory during wiring or doctor tests.
+    from halyard.agents.antigravity import sidecar as antigravity_sidecar
+
+    monkeypatch.setattr(antigravity_sidecar, "_config_home", lambda: nowhere / ".gemini" / "config")
+
 
 @pytest.fixture
 def anywhere(tmp_path: Path) -> Path:

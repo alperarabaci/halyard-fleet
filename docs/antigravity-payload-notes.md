@@ -1,15 +1,22 @@
 # Antigravity hook behaviour
 
-> **Where things stand (December 2026).** Halyard now wires Antigravity for its
-> replies alone (`Stop`). It puts no gate in front of its calls — a command
-> leaving the sandbox was asked again in the app however the hook answered — and
-> sends it nothing: Antigravity 2.38.0 starts its language server with
-> `--read_host_bridge_token_from_stdin` instead of `--csrf_token`, so the token
-> that delivery read off the process table is no longer on any command line, and
-> `agentapi send-message --as-user` is offered only to the application's own
-> sidecars. What is below about the gate, `agentapi` delivery and
-> `PreInvocation` is the record of how those worked before; the parts about
-> `Stop` and the transcript are still what the relay is built on.
+> **Where things stand (December 2026).** Halyard wires Antigravity for its
+> replies (`Stop` in `.agents/hooks.json`) and installs an official Antigravity
+> sidecar definition (`~/.gemini/config/sidecars/halyard/sidecar.json`) for
+> operator-initiated message delivery via a local outbox and
+> `agentapi send-message --as-user`. It puts no gate in front of Antigravity's
+> tool calls (`Hooks.gate = False`) — a command leaving the sandbox was asked
+> again in the app however the hook answered — and it still refuses every
+> unattended turn (`refuses_unattended`).
+>
+> The older process-table delivery (`--csrf_token` off `ps`/`lsof`) and
+> `PreInvocation` injection remain removed: Antigravity 2.38.0 passes its host
+> bridge token on stdin (`--read_host_bridge_token_from_stdin`), and
+> `agentapi send-message --as-user` is restricted to Antigravity's own
+> sidecars. What is below about the gate, the old `agentapi` delivery and
+> `PreInvocation` is the historical record; the sections on `Stop`, the
+> transcript, and the sidecar findings below describe what the current adapter
+> is built on.
 
 What was found before writing any adapter, and how each part was established.
 Two sources, kept apart on purpose:
@@ -464,8 +471,94 @@ Nothing found so far provides one.
 6. **What is the default hook timeout?** The ordering `approval < bridge < hook`
    is enforced at startup and has to hold here too.
 
+## Official sidecar delivery and `Stop` hardening (Antigravity 2.38.0)
+
+### `agentapi send-message --as-user` CLI surface — measured
+
+Measured directly against
+`/Applications/Antigravity.app/Contents/Resources/bin/language_server agentapi send-message`:
+
+```
+Usage: agentapi send-message [--title=<title>] [--as-user [--model=<flash_lite|flash|pro|model_id>]] <recipient_id> <content>
+```
+
+- Uses Go's `flag.FlagSet` (`-as-user`, `-model`, `-title`; `--title` is not
+  allowed with `--as-user`; omitting `--model` keeps the conversation's own
+  model).
+- Supports `--` as a standard flag terminator: `--` is consumed and every
+  argument after it is parsed strictly as positional (`<recipient_id>` then
+  `<content>`). Measured with `---`, `--bogus`, and `--as-user` after `--`:
+  none are misinterpreted as flags, so multi-line Markdown reports starting
+  with `---` or `- item` pass through verbatim without a shell.
+- Errors exit with status `1` and print JSON `{"response": {}, "error": "..."}`
+  on stdout (unknown flags also write Go usage text to stderr).
+- Outside a sidecar process, `--as-user` fails immediately with exit `1` and
+  `{"response": {}, "error": "--as-user can only be used by a sidecar, such as a scheduled automation"}`.
+
+### Sidecar configuration and consent boundary — documented
+
+Per `https://antigravity.google/docs/sidecars`:
+
+- Global sidecars are discovered at
+  `~/.gemini/config/sidecars/<id>/sidecar.json` with `command`, `args`,
+  `restart_policy`, `display_name`, and `description`.
+- Antigravity launches enabled sidecars itself and places `agentapi` on their
+  `PATH`.
+- Sidecars are disabled by default and must be explicitly enabled by the user
+  in `~/.gemini/config/config.json`:
+
+```json
+{
+  "sidecars": {
+    "halyard": {
+      "enabled": true
+    }
+  }
+}
+```
+
+Halyard never edits `~/.gemini/config/config.json`. `halyard wire` writes only
+`~/.gemini/config/sidecars/halyard/sidecar.json` (pointing `python3` at
+`bridge/sidecar.py`), and `halyard unwire` removes it only if it points at this
+checkout. The sidecar opens no listening port, reads no token or process table,
+long-polls `POST /v1/outbox/take`, invokes
+`agentapi send-message --as-user -- <conversation_id> <content>` **once** with
+no retries, and posts the outcome to `POST /v1/outbox/done`.
+
+### Live user-enabled sidecar check — run once after enabling
+
+Because enabling a sidecar requires editing `~/.gemini/config/config.json` and
+restarting Antigravity Desktop, run this one-shot check after enabling
+`"halyard"`:
+
+1. Run `halyard wire` and add `{"sidecars": {"halyard": {"enabled": true}}}` to
+   `~/.gemini/config/config.json`, then restart Antigravity.
+2. Run `halyard doctor` and confirm `Halyard sidecar is connected`.
+3. Send a short test message from Telegram to an open Desktop Antigravity
+   conversation and verify it appears as a user turn and its reply comes back
+   through `Stop`. If `agentapi send-message --as-user` rejects an existing
+   Desktop conversation, the exact error string is returned to Telegram and
+   recorded in `logs/halyard.log`.
+
+### `Stop` relay hardening — measured / documented
+
+- **`terminationReason` filter:** Antigravity's `Stop` payload carries
+  `terminationReason` (`"NO_TOOL_CALL"` for a normal completed turn;
+  `"USER_CANCELED"`, `"ERROR"`, `"MAX_INVOCATIONS"`, etc. otherwise). When
+  present and not `"NO_TOOL_CALL"`, `bridge/relay.py` logs the reason to the
+  bridge log and exits `0` without reading `transcript.jsonl`, preventing a
+  canceled or failed turn from replaying the previous turn's
+  `PLANNER_RESPONSE`.
+- **`transcript_full.jsonl` fallback:** When the last completed
+  `PLANNER_RESPONSE` in `transcript.jsonl` lists `"content"` in
+  `truncated_fields`, `bridge/_settings.py` reads the matching `step_index`
+  from the sibling `transcript_full.jsonl` file and falls back to the
+  truncated `content` only if `transcript_full.jsonl` is absent or unreadable.
+- **Fail-open visibility:** `bridge/relay.py` always exits `0` with empty
+  stdout, and records a one-line, content-free summary in the weekly bridge log
+  if posting to the control plane or parsing fails.
+
 ## What not to do yet
 
-Do not wire an Antigravity project. Until question 1 is answered, the wrapper
-that makes every failure a refusal may be making them approvals, and that is the
-one property this project exists to provide.
+Do not wire a `PreToolUse` gate for Antigravity. `Hooks.gate = False` stays off
+until sandbox-bypass approvals can be answered without prompting twice.

@@ -892,3 +892,71 @@ def test_antigravity_with_no_hooks_file_is_missing_its_replies(tmp_path: Path) -
 
     assert problems == 1
     assert any("its replies will not reach the channel" in line for line in lines)
+
+
+def test_doctor_reports_antigravity_sidecar_states_and_heartbeat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from halyard.agents.antigravity import sidecar
+    from halyard.agents.base import SessionRef
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    monkeypatch.setattr(
+        "halyard.agents.antigravity.find_antigravity_binary",
+        lambda *a: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+    )
+    monkeypatch.setattr(
+        "halyard.agents.antigravity.find_session",
+        lambda name: SessionRef(session_id="conv-1", name=name, cwd=None),
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "hooks.json").write_text(
+        json.dumps({"halyard": {"Stop": [{"command": str(doctor.BRIDGE_DIR / "relay.py")}]}})
+    )
+    seat = Seat("gdrv", "antigravity", "a-conversation", "-1001", Role.DRIVER)
+
+    # 1. No sidecar.json and sidecar disconnected in /health.
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": False}}
+    )
+    assert problems == 0
+    assert any("sidecar is not connected" in line for line in lines)
+    assert any("no sidecar at" in line for line in lines)
+    assert any("halyard wire" in line for line in lines)
+
+    # 2. sidecar.json installed, but not yet enabled in config.json.
+    sidecar.install(doctor.BRIDGE_DIR)
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": False}}
+    )
+    assert problems == 0
+    assert any("is not enabled in" in line for line in lines)
+    assert any('"enabled": true' in line for line in lines)
+    assert not sidecar.user_config_path().exists()
+
+    # 3. User enables sidecar in config.json and sidecar connects to Halyard.
+    cfg = sidecar.user_config_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"sidecars": {"halyard": {"enabled": True}}}), encoding="utf-8")
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": True}}
+    )
+    assert problems == 0
+    assert any("Halyard sidecar is connected" in line for line in lines)
+    assert any("sidecar installed and enabled" in line for line in lines)
+
+
+def test_upkeep_gemini_model_is_a_failure_in_doctor() -> None:
+    from halyard.upkeep import Job
+
+    lines = doctor._refused(
+        one_shot_settings(),
+        [],
+        upkeep_jobs=[Job(name="runs-advice", model="gemini-3-pro")],
+    )
+
+    assert len(lines) == 1
+    assert lines[0].startswith(doctor.FAIL)
+    assert "upkeep runs-advice: gemini-3-pro runs on Antigravity" in lines[0]

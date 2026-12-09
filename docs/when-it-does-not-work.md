@@ -185,6 +185,37 @@ uv run halyard wire .
 
 The measurements are in [Antigravity notes](antigravity-payload-notes.md).
 
+## Messages to Antigravity fail with "Halyard sidecar for Antigravity is not connected"
+
+Operator-initiated messages to Antigravity are delivered by the official
+Antigravity sidecar (`bridge/sidecar.py`), which Antigravity launches only when
+the desktop app is open and the sidecar is enabled in
+`~/.gemini/config/config.json`.
+
+1. Make sure `~/.gemini/config/sidecars/halyard/sidecar.json` is installed:
+   ```bash
+   uv run halyard wire
+   ```
+2. Enable `"halyard"` in `~/.gemini/config/config.json` (Halyard never edits
+   that file for you):
+   ```json
+   {
+     "sidecars": {
+       "halyard": {
+         "enabled": true
+       }
+     }
+   }
+   ```
+3. Restart Antigravity Desktop and run `make doctor` to verify
+   `Halyard sidecar is connected`.
+
+If a manual `/transition` fails while the sidecar is disconnected, Halyard keeps
+the prepared transition text in Telegram so you can paste it in without
+re-running commands or inspections. Conversations started in the `agy` CLI live
+in a separate store (`~/.gemini/antigravity-cli/`) and cannot receive sidecar
+deliveries — reopen the work in the Antigravity desktop app instead.
+
 ## The service is installed and launchd says it does not exist
 
 ```

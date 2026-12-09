@@ -17,7 +17,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 
-def one_shot_models(settings, projects: Iterable) -> list[tuple[str, str]]:
+def one_shot_models(
+    settings, projects: Iterable, upkeep_jobs: Iterable = ()
+) -> list[tuple[str, str]]:
     """Every model a turn Halyard starts by itself is set to take, with where
     it is set. Only the ones written down: one left unset takes another's, or
     the default runtime's own."""
@@ -30,17 +32,20 @@ def one_shot_models(settings, projects: Iterable) -> list[tuple[str, str]]:
     for project in projects:
         for name, chosen in project.inspection_models.items():
             named.append((f"{project.name}'s inspection {name}", chosen.model))
+    for job in upkeep_jobs:
+        if getattr(job, "model", None):
+            named.append((f"upkeep {job.name}", job.model))
     return [(where, model.strip()) for where, model in named if model and model.strip()]
 
 
-def refusals(settings, projects: Iterable) -> list[str]:
+def refusals(settings, projects: Iterable, upkeep_jobs: Iterable = ()) -> list[str]:
     """A sentence for each thing the configuration asks that will not run."""
     from halyard.agents import registry
 
     projects = list(projects)
     said = [
         f"{where}: {why}. Those turns do not run; name a model of another runtime."
-        for where, model in one_shot_models(settings, projects)
+        for where, model in one_shot_models(settings, projects, upkeep_jobs)
         if (why := registry.unattended_refusal(model))
     ]
     for project in projects:

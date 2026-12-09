@@ -480,3 +480,42 @@ def test_a_sample_s_inspections_go_in_each_with_its_model(tmp_path: Path) -> Non
         name: (choice.model, choice.effort) for name, choice in cart.inspection_models.items()
     } == {"test-reliability": ("opus", "high"), "over-engineering": ("sonnet", "medium")}
     assert "HALYARD_KEEP_INSPECTIONS" not in text
+
+
+# --- a sample with Antigravity agents and Claude/GPT inspections ---------------
+
+
+def test_antigravity_sample_keeps_manual_transitions_and_non_gemini_inspections(
+    tmp_path: Path,
+) -> None:
+    """Sample 11: two Antigravity agents coordinated by manual transitions,
+    no workflows, and inspections on Claude and Codex (GPT) — never Gemini."""
+    from types import SimpleNamespace
+
+    from halyard import unattended
+
+    config = tmp_path / "halyard.yaml"
+    config.write_text(THEIRS, encoding="utf-8")
+    where = tmp_path / "cart-antigravity"
+    where.mkdir()
+
+    code, _ = added(config, where, "11", answers=["", "-100888"])
+
+    projects = {p.name: p for p in projects_from_yaml(config.read_text(encoding="utf-8"))}
+    cart = projects["cart-antigravity"]
+    assert code == 0
+    assert {(seat.label, seat.runtime, seat.chat) for seat in cart.seats} == {
+        ("cart-gnav", "antigravity", "-100777"),
+        ("cart-gdrv", "antigravity", "-100888"),
+    }
+    assert cart.workflows.flows == {}
+    assert set(cart.transitions) == {"develop", "developed", "close"}
+    assert cart.transitions["close"].commands == ("test-fast",)
+    assert cart.transitions["close"].inspections == ("test-reliability", "over-engineering")
+    assert {
+        name: (choice.model, choice.effort) for name, choice in cart.inspection_models.items()
+    } == {"test-reliability": ("opus", "high"), "over-engineering": ("gpt-6.1-sol", "high")}
+    empty = SimpleNamespace(
+        default_model=None, commit_model=None, compaction_model=None, inspection_model=None
+    )
+    assert unattended.refusals(empty, [cart]) == []

@@ -122,6 +122,13 @@ def main(args: Sequence[str]) -> int:
     if registry.for_model(inherited) != registry.DEFAULT:
         inherited = None
     model = job.model or inherited or "sonnet"
+    if why := registry.unattended_refusal(model):
+        print(
+            f"halyard upkeep: {why}. Name a model of another runtime under "
+            "`upkeep: runs-advice: model:`.",
+            file=sys.stderr,
+        )
+        return 2
     if registry.for_model(model) != registry.DEFAULT:
         print(
             f"halyard upkeep: {model} runs on {registry.for_model(model)}, and this job needs "

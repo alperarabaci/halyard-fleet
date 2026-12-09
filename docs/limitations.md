@@ -81,15 +81,20 @@ on it.
   `caffeinate`, which simply does nothing elsewhere. Windows is untried
   entirely. If you run it somewhere else, `halyard doctor` is the first thing
   to read and the place a wrong assumption will show up.
-- **Halyard sends Antigravity nothing.** Its replies come back to the phone, and
-  you can run a transition on one from there, but nothing goes the other way:
-  Antigravity 2.38.0 keeps the address of its open conversations out of reach of
-  anything outside it, and digging it out would be the kind of use Google
-  suspends accounts over. A message typed into its chat is not sent, and a
-  transition run towards it puts its text in the chat for you to paste into the
-  app.
+- **Sending to Antigravity requires the desktop app open with the Halyard sidecar enabled.**
+  Antigravity 2.38.0 keeps its open conversations behind the official sidecar
+  interface (`agentapi send-message --as-user`). `halyard wire` installs
+  `~/.gemini/config/sidecars/halyard/sidecar.json` without editing
+  `~/.gemini/config/config.json`; once you enable `"halyard"` there and restart
+  Antigravity, messages you type and manual `/transition` runs are delivered to
+  open Desktop conversations (never to `agy` CLI conversations, which live in a
+  separate store). Each delivery is attempted once with no automatic retries. If
+  the sidecar is disconnected, Halyard fails fast with a clear error, and a
+  manual `/transition` keeps its prepared text in Telegram so command and
+  inspection output is not lost.
 - **Antigravity's approvals stay in Antigravity.** Halyard brings its replies
-  back but puts no gate in front of its calls: a command
+  back and delivers operator-initiated messages through its sidecar, but puts no
+  gate in front of its calls: a command
   approved from your phone was asked a second time in the desktop app whenever
   the agent left the sandbox. Antigravity ignores a hook that tries to grant
   that, deliberately — honouring it would let whoever controls the hook run
@@ -101,12 +106,12 @@ on it.
 - **Halyard never puts work to Antigravity by itself.** Google suspends accounts
   over automated use of it, so Halyard only carries what you send — a message, a
   transition you run by hand — and brings the reply back. No inspection, commit
-  message or compaction record runs on a `gemini-…` model, and no workflow step
-  sends to an Antigravity agent. A configuration asking for either is not used:
-  Halyard starts anyway, says what it left out on the phone and in its log, and
-  `halyard doctor` lists it. A workflow whose step can only go to an Antigravity
-  agent is not loaded; one that could go elsewhere is stopped if a run is about
-  to send to one.
+  message, compaction record or upkeep job runs on a `gemini-…` model, and no
+  workflow step sends to an Antigravity agent. A configuration asking for either
+  is not used: Halyard starts anyway, says what it left out on the phone and in
+  its log, and `halyard doctor` lists it. A workflow whose step can only go to
+  an Antigravity agent is not loaded; one that could go elsewhere is stopped if
+  a run is about to send to one.
 
 ---
 

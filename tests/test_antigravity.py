@@ -86,21 +86,20 @@ def test_the_directory_is_left_unset(tmp_path: Path) -> None:
     assert find_session("seat", root=root).cwd is None
 
 
-# --- what Halyard sends it: nothing ------------------------------------------
+# --- official sidecar outbox delivery ----------------------------------------
 
 
 def test_nothing_can_be_chosen() -> None:
-    """A model or an effort would apply to messages that are never sent. The
-    empty sets are reported rather than omitted, so `/options` says so."""
+    """No model or effort overrides: Antigravity keeps the conversation's own."""
     options = AntigravityRunner().options()
 
     assert options["model"][0] == ()
     assert options["effort"][0] == ()
 
 
-async def test_a_message_is_never_sent_and_the_runner_says_why(monkeypatch) -> None:
-    """Antigravity 2.38.0 keeps the token its conversations are reached with
-    off every command line. Nothing is run to try: not `agentapi`, not `ps`."""
+async def test_disconnected_sidecar_fails_fast_without_running_subprocesses(monkeypatch) -> None:
+    """When Antigravity is closed or the sidecar is not enabled, `send()` fails
+    immediately with a clear reason and spawns no external process."""
     ran = []
 
     async def no_process(*arguments, **_):
@@ -110,21 +109,191 @@ async def test_a_message_is_never_sent_and_the_runner_says_why(monkeypatch) -> N
     monkeypatch.setattr(asyncio, "create_subprocess_exec", no_process)
     runner = AntigravityRunner()
 
+    assert runner.outbox_connected() is False
     assert await runner.send("abc", "build it") is False
     assert ran == []
-    assert "paste it into the app" in runner.last_error("abc")
+    error = runner.last_error("abc") or ""
+    assert "sidecar" in error.lower()
+    assert "Antigravity" in error
     assert runner.busy("abc") is False
 
 
-def test_the_runtime_says_it_takes_no_messages() -> None:
+async def test_cli_conversation_is_refused_even_when_sidecar_is_connected() -> None:
+    """`agy` CLI keeps its own store; nothing should enter the outbox for it."""
+    now = [100.0]
+    runner = AntigravityRunner(clock=lambda: now[0], is_cli_session=lambda sid: sid == "cli-1")
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+    assert runner.outbox_connected() is True
+
+    assert await runner.send("cli-1", "hello") is False
+    assert "agy CLI" in (runner.last_error("cli-1") or "")
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+
+
+async def test_outbox_long_poll_delivers_large_multiline_markdown_report() -> None:
+    """A 35+ KB multi-line Markdown `close` report travels intact through the
+    outbox long-poll and completes when the sidecar reports `ok=True`."""
+    runner = AntigravityRunner(delivery_timeout=5.0)
+    report = (
+        "---\n"
+        "# Close transition report\n\n"
+        "- item starting with dash\n"
+        "--looks-like-flag\n\n"
+        + ("```diff\n- old line\n+ new line with unicode çğışöü\n```\n" * 800)
+    )
+    assert len(report.encode("utf-8")) > 35_000
+
+    # Sidecar begins long-polling before the message is queued.
+    poll_task = asyncio.create_task(runner.take_outbox(wait_seconds=2.0))
+    await asyncio.sleep(0.02)
+    assert runner.outbox_connected() is True
+
+    send_task = asyncio.create_task(runner.send("conv-42", report))
+    item = await poll_task
+    assert item is not None
+    assert item.session_id == "conv-42"
+    assert item.text == report
+    assert runner.busy("conv-42") is True
+
+    assert runner.finish_outbox(item.delivery_id, ok=True) is True
+    assert await send_task is True
+    assert runner.busy("conv-42") is False
+    assert runner.last_error("conv-42") is None
+
+
+async def test_outbox_failure_is_not_retried_and_preserves_error() -> None:
+    """Single attempt only: a failed delivery resolves `send()` as False,
+    records the exact error, and leaves nothing re-queued in the outbox."""
+    runner = AntigravityRunner(delivery_timeout=5.0)
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+
+    send_task = asyncio.create_task(runner.send("conv-99", "ship it"))
+    await asyncio.sleep(0.02)
+    item = await runner.take_outbox(wait_seconds=0.5)
+    assert item is not None
+
+    assert runner.finish_outbox(item.delivery_id, ok=False, error="conversation not found") is True
+    assert await send_task is False
+    assert runner.last_error("conv-99") == "conversation not found"
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+
+
+async def test_sidecar_heartbeat_expires_after_ttl() -> None:
+    now = [10.0]
+    runner = AntigravityRunner(sidecar_ttl=30.0, clock=lambda: now[0])
+
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+    assert runner.outbox_connected() is True
+
+    now[0] = 39.0
+    assert runner.outbox_connected() is True
+
+    now[0] = 41.0
+    assert runner.outbox_connected() is False
+    assert await runner.send("conv-1", "hello") is False
+    assert "sidecar" in (runner.last_error("conv-1") or "").lower()
+
+
+def test_the_runtime_spec_keeps_unattended_off_and_gate_off() -> None:
     from halyard.agents import registry
 
     spec = registry.get("antigravity")
 
     assert spec is not None
-    assert "paste it into the app" in spec.takes_no_messages
+    assert spec.takes_no_messages == ""
+    assert spec.refuses_unattended
     assert spec.hooks.gate is False
     assert spec.hooks.extra == ()
+    assert spec.install_helper is not None
+    assert spec.uninstall_helper is not None
+    assert spec.check_wired is not None
+
+
+def test_sidecar_script_passes_large_dash_prefixed_markdown_once_without_shell(
+    tmp_path: Path,
+) -> None:
+    """`bridge/sidecar.py` calls `agentapi send-message --as-user -- <id> <text>`
+    exactly once, preserving leading dashes and 40+ KB Markdown verbatim."""
+    sys.path.insert(0, str(BRIDGE))
+    try:
+        import sidecar as sidecar_bridge
+    finally:
+        sys.path.remove(str(BRIDGE))
+
+    captured = tmp_path / "argv.json"
+    calls_file = tmp_path / "calls.txt"
+    fake_agentapi = tmp_path / "fake-agentapi"
+    fake_agentapi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(calls_file)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+        f"with open({str(captured)!r}, 'w', encoding='utf-8') as f: json.dump(sys.argv[1:], f)\n"
+        "print(json.dumps({'response': {'ok': True}}))\n",
+        encoding="utf-8",
+    )
+    fake_agentapi.chmod(0o755)
+
+    body = "---\n--flag-like-heading\n- bullet\n" + ("Line with `code` and $VAR\n" * 1600)
+    assert len(body.encode("utf-8")) > 35_000
+
+    ok, error = sidecar_bridge.deliver_message("conv-123", body, binary=str(fake_agentapi))
+
+    assert (ok, error) == (True, None)
+    assert calls_file.read_text(encoding="utf-8").splitlines() == ["1"]
+    argv = json.loads(captured.read_text(encoding="utf-8"))
+    assert argv == ["send-message", "--as-user", "--", "conv-123", body]
+
+
+def test_sidecar_script_reports_json_error_and_never_retries(tmp_path: Path) -> None:
+    """Even if `agentapi` exits 0 with a JSON `error` field (or exits non-zero),
+    the sidecar fails after a single attempt and returns the error string."""
+    sys.path.insert(0, str(BRIDGE))
+    try:
+        import sidecar as sidecar_bridge
+    finally:
+        sys.path.remove(str(BRIDGE))
+
+    calls_file = tmp_path / "calls.txt"
+    fake_agentapi = tmp_path / "fake-agentapi-err"
+    fake_agentapi.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        f"with open({str(calls_file)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+        "print(json.dumps({'response': {}, 'error': 'conversation is closed'}))\n",
+        encoding="utf-8",
+    )
+    fake_agentapi.chmod(0o755)
+
+    ok, error = sidecar_bridge.deliver_message("conv-123", "hi", binary=str(fake_agentapi))
+
+    assert ok is False
+    assert error == "conversation is closed"
+    assert calls_file.read_text(encoding="utf-8").splitlines() == ["1"]
+
+
+def test_sidecar_and_antigravity_adapter_never_read_tokens_or_process_tables() -> None:
+    """Policy tripwire: no token variables, no `ps`/`lsof`, no `shell=True`, no
+    listening TCP sockets in the sidecar or Antigravity runner."""
+    repo = Path(__file__).resolve().parent.parent
+    files = [
+        repo / "bridge" / "sidecar.py",
+        repo / "src" / "halyard" / "agents" / "antigravity" / "runner.py",
+        repo / "src" / "halyard" / "agents" / "antigravity" / "sidecar.py",
+    ]
+    forbidden = (
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "--csrf_token",
+        "shell=True",
+        "HTTPServer",
+        "socket.bind",
+        '"lsof"',
+        '"ps"',
+    )
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        for banned in forbidden:
+            assert banned not in source, f"{path.name} must not reference {banned!r}"
 
 
 # --- the bridge --------------------------------------------------------------

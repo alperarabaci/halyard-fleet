@@ -50,7 +50,9 @@ def bridge_log_path(when: datetime | None = None) -> Path:
     ISO week, so the number agrees with the year beside it in the days around
     New Year, where the calendar year and the ISO year part company.
     """
-    return BRIDGE_LOG_DIR / f"bridge-{(when or datetime.now()).strftime('%G-W%V')}.log"
+    override = (os.environ.get("HALYARD_BRIDGE_LOG_DIR") or "").strip()
+    log_dir = Path(override) if override else BRIDGE_LOG_DIR
+    return log_dir / f"bridge-{(when or datetime.now()).strftime('%G-W%V')}.log"
 
 
 #: Searched in order, first hit wins. `halyard.yaml` is the file the control
@@ -181,6 +183,36 @@ def antigravity_title(conversation_id: str | None, home: Path | None = None) -> 
     return match.group(1) if match else None
 
 
+def _antigravity_full_content(transcript: Path, step_index: object) -> str | None:
+    """Read an untruncated `PLANNER_RESPONSE` from sibling `transcript_full.jsonl`."""
+    if step_index is None:
+        return None
+    full_path = transcript.parent / "transcript_full.jsonl"
+    found: str | None = None
+    try:
+        with full_path.open(encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and record.get("step_index") == step_index
+                    and record.get("type") == "PLANNER_RESPONSE"
+                    and record.get("status") in (None, "DONE")
+                ):
+                    content = record.get("content")
+                    if isinstance(content, str) and content.strip():
+                        found = content
+    except OSError:
+        return None
+    return found
+
+
 def antigravity_reply(transcript_path: str | None) -> str | None:
     """What the agent last said, read out of its own transcript.
 
@@ -192,7 +224,9 @@ def antigravity_reply(transcript_path: str | None) -> str | None:
 
     Only records that finished are considered. A `PLANNER_RESPONSE` is written
     before it is complete, and relaying a half-formed one would send a sentence
-    that stops mid-word and never correct it.
+    that stops mid-word and never correct it. When `truncated_fields` names
+    `"content"`, the full text is read from the sibling `transcript_full.jsonl`
+    matching `step_index`, falling back to `content` if that file is absent.
     """
     if not transcript_path:
         return None
@@ -213,6 +247,11 @@ def antigravity_reply(transcript_path: str | None) -> str | None:
             continue
         if record.get("status") not in (None, "DONE"):
             continue
+        truncated = record.get("truncated_fields")
+        if isinstance(truncated, list) and "content" in truncated:
+            full = _antigravity_full_content(Path(transcript_path), record.get("step_index"))
+            if full:
+                return full
         content = record.get("content")
         if isinstance(content, str) and content.strip():
             return content
