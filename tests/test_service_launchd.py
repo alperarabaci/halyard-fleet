@@ -64,6 +64,17 @@ def test_the_agent_carries_a_path_that_finds_uv(tmp_path: Path) -> None:
     assert "/opt/homebrew/bin" in document["EnvironmentVariables"]["PATH"]
 
 
+def test_the_agent_runs_without_launchd_s_cpu_and_io_limits(tmp_path: Path) -> None:
+    """A job that names no `ProcessType` is throttled, and so is everything it
+    starts: a test suite from the phone ran several times slower than in a
+    terminal."""
+    document = plistlib.loads(
+        service.render_plist(tmp_path, "/usr/bin/git", "/opt/homebrew/bin/uv", tmp_path / "l.log")
+    )
+
+    assert document["ProcessType"] == "Interactive"
+
+
 def test_the_path_finds_a_uv_installed_where_uv_installs_itself() -> None:
     """The fixed list did not include `~/.local/bin`, which is where uv's own
     installer puts it — and a project's `make` target calling `uv sync` failed
@@ -324,6 +335,13 @@ def test_a_bootstrap_that_loses_the_race_is_retried(macos, monkeypatch, tmp_path
     assert len(attempts) == 3
 
 
+def test_a_bootstrap_waits_as_long_as_the_old_service_can_take_to_go() -> None:
+    """The old service finishes the requests it holds before it goes, and a
+    sidecar's long-poll is held for up to 25 seconds. Two seconds of retries
+    left the agent unloaded, and the gate down, after `service install`."""
+    assert service.BOOTSTRAP_ATTEMPTS * service.BOOTSTRAP_PAUSE_SECONDS >= 30
+
+
 def test_a_bootstrap_that_never_succeeds_gives_up_with_what_launchd_said(
     macos, monkeypatch, tmp_path, capsys
 ) -> None:
@@ -440,6 +458,42 @@ def test_doctor_reports_where_this_shell_finds_it_instead(tmp_path: Path) -> Non
     lines, _ = doctor.check_service_path(_agent_with(str(tmp_path / "empty"), tmp_path))
 
     assert any("this shell finds" in line for line in lines)
+
+
+def test_doctor_warns_about_an_agent_installed_before_it_said_interactive(
+    tmp_path: Path,
+) -> None:
+    """The plist is written once, at install. One from an older release keeps
+    every command it starts throttled until it is installed again."""
+    from halyard import doctor
+
+    bin_dir = tmp_path / "bin"
+    for tool in doctor.SERVICE_NEEDS:
+        _tool(bin_dir, tool)
+
+    lines, problems = doctor.check_service_path(_agent_with(str(bin_dir), tmp_path))
+
+    assert problems == 0, "slower, not broken"
+    assert any("launchd's CPU and I/O limits" in line for line in lines)
+    assert lines[-1].strip() == "halyard service install"
+
+
+def test_doctor_says_nothing_of_limits_for_an_interactive_agent(tmp_path: Path) -> None:
+    from halyard import doctor
+
+    bin_dir = tmp_path / "bin"
+    for tool in doctor.SERVICE_NEEDS:
+        _tool(bin_dir, tool)
+    plist = tmp_path / "com.halyard.fleet.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {"EnvironmentVariables": {"PATH": str(bin_dir)}, "ProcessType": "Interactive"}
+        )
+    )
+
+    lines, _ = doctor.check_service_path(plist)
+
+    assert not any("limits" in line for line in lines)
 
 
 def test_doctor_survives_a_plist_it_cannot_parse(tmp_path: Path) -> None:

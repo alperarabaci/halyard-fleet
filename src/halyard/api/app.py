@@ -139,6 +139,12 @@ class ApprovalRequestBody(BaseModel):
     #: Whether the chat this came from approves its own calls — the bridge's
     #: reading of it. See `ApprovalService` and `HALYARD_OVERRIDE_AGENT_APPROVALS`.
     agent_approves: bool = False
+    #: The chat's own reviewer has just refused this call, and the bridge asks
+    #: whether a person allows it anyway. Always a card. A yes lets the same
+    #: call through once, told by `call_digest`: a digest of the whole call,
+    #: so a retry that differs in anything that matters is not the one allowed.
+    refused_by_agent: bool = False
+    call_digest: str | None = None
 
 
 class AnsweredBody(BaseModel):
@@ -845,6 +851,8 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             permission_mode=body.permission_mode,
             hook_event=body.hook_event,
             agent_approves=body.agent_approves,
+            refused_by_agent=body.refused_by_agent,
+            call_digest=body.call_digest,
         )
         return ApprovalResponse(
             decision=outcome.decision,

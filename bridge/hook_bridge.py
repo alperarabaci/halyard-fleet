@@ -31,6 +31,7 @@ refuses to start if that ordering is broken.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -306,7 +307,24 @@ def build_body(payload: dict) -> dict:
         # Whether the chat has its own reviewer approving for it — what the
         # person chose there. The control plane decides what to do with it.
         "agent_approves": _approves_itself(runtime, payload, transcript),
+        # Which call this is, whole: a yes given after the chat's own reviewer
+        # refused it is for this call and no other. See `denied.py`.
+        "call_digest": _digest(tool_input),
     }
+
+
+def _digest(tool_input: object) -> str:
+    """A digest of what a call would do. Its `description` and `timeout` are
+    left out: a retry may word the one and guess the other differently, and
+    neither changes what runs. Everything else counts, `Write`'s content and
+    Bash's `dangerouslyDisableSandbox` included."""
+    told = (
+        {k: v for k, v in tool_input.items() if k not in ("description", "timeout")}
+        if isinstance(tool_input, dict)
+        else tool_input
+    )
+    written = json.dumps(told, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(written.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _approves_itself(runtime: str, payload: dict, transcript: str | None) -> bool:

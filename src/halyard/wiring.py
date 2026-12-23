@@ -209,7 +209,7 @@ def _write(path: Path, config: dict) -> None:
 
 #: The bridge scripts, by name. Enough to recognise a Halyard hook written by
 #: an installation that is not this one.
-_SCRIPTS = frozenset({"hook.sh", "relay.py", "permission_hook.sh", "inject.py"})
+_SCRIPTS = frozenset({"hook.sh", "relay.py", "permission_hook.sh", "inject.py", "denied.py"})
 
 
 def _is_ours(command: object) -> bool:

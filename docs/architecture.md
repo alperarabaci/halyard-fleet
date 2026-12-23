@@ -95,6 +95,7 @@ halyard-fleet/
 │   ├── hook_bridge.py     # the approval bridge
 │   ├── permission_hook.sh # Codex's PermissionRequest, which answers in its own shape
 │   ├── relay.py           # the Stop-hook relay, which fails open on purpose
+│   ├── denied.py          # asks about a call Claude Code's auto mode refused
 │   ├── sidecar.py         # official Antigravity sidecar bridge for local outbox delivery
 │   ├── compaction.py      # hands a session its record back after a compaction
 │   ├── opencode.ts        # the gate, as an opencode plugin

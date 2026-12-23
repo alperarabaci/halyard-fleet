@@ -349,6 +349,30 @@ the "does Claude Code really honour the decision" link is proven by hand, once, 
 Only the timeout ceiling is left, and it does not block Phase 1 — it sets how long the approval
 window can reasonably be, which is a defaults question, not a design one.
 
+## What auto mode refuses: `PermissionDenied`
+
+- **Claude Code version observed:** 2.1.355
+- **Measured on:** 2026-12-23, with `claude -p --permission-mode auto` in a throwaway project whose
+  `autoMode.soft_deny` names one harmless script, so its refusal could be had on demand.
+
+The event fires when auto mode's reviewer refuses a call, with `tool_name`, `tool_input`,
+`tool_use_id`, `permission_mode: auto` and a `reason` that begins with the rule in brackets:
+`[Destructive or Unwanted Actions]`, `[No rule named]`.
+
+| Answered | What happened |
+|---|---|
+| nothing | the refusal stood, and the turn went on |
+| `retry: true`, after 20 s | the turn waited all 20; the model was told it may retry, and did; the reviewer refused the retry too |
+| `retry: true`, then `allow` from `PreToolUse` on the retry | the command ran |
+
+So `retry` alone changes nothing: the same reviewer sees the same call. A `PreToolUse` allow is what
+lets it through, which is why a yes on the phone is kept for the retry and spent by it. The answer
+goes in `hookSpecificOutput`, as `{"hookEventName": "PermissionDenied", "retry": true}`.
+
+Documented and not measured: `retry` is ignored for a refusal with no verdict (`Classifier
+unavailable`, or a reason beginning `Auto mode could not evaluate`), so those put nothing on the
+phone; and the event does not fire for a deny rule, a `PreToolUse` denial or a refusal at the desk.
+
 ## Open questions raised during observation
 
 - **`permission_mode: bypassPermissions`.** Does a PreToolUse hook still fire, and is its deny still

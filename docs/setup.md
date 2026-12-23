@@ -128,6 +128,18 @@ guarantees.
         ]
       }
     ],
+    "PermissionDenied": [
+      {
+        "matcher": "Bash|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/halyard-fleet/bridge/denied.py",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
     "PreCompact": [
       {
         "hooks": [
@@ -187,7 +199,7 @@ gitignored, so a machine-specific path does not break a teammate's checkout.
 >
 > ```json
 > {
->   "hooks": { "PreToolUse": [ ... ], "PreCompact": [ ... ], "SessionStart": [ ... ], "Stop": [ ... ] },
+>   "hooks": { "PreToolUse": [ ... ], "PermissionDenied": [ ... ], "PreCompact": [ ... ], "SessionStart": [ ... ], "Stop": [ ... ] },
 >   "permissions": { "allow": [ "Bash(uv run *)", "..." ] }
 > }
 > ```
@@ -207,6 +219,11 @@ The matcher is a list rather than everything: Bash, the file tools, the question
 and web fetches. `Read` and the client's own tool loading fire too, and gating them would put a
 card in front of every file read. Each of these needs Halyard running, as Bash does; `writes:` and
 `tools:` say which should not have to ask — see [Configuring a project](configuration.md).
+
+**`PermissionDenied` → `denied.py`** asks about a call Claude Code's auto mode refused. A chat in
+auto mode is left to its own reviewer, so without this a refusal is said at the desk and nowhere
+else. The card says what was refused and why; allowing it lets that one call through, once, and the
+agent tries it again. Unanswered, denied, paused, or with Halyard down, the refusal stands.
 
 **`PreCompact` and `SessionStart` → `compaction.py`** keep a session's place across a compaction:
 the first has Halyard write a record about the session, the second hands it back once the summary

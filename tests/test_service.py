@@ -1835,3 +1835,135 @@ async def test_a_call_whose_card_could_not_be_sent_is_told_as_denied(tmp_path: P
     assert told["request_id"] == outcome.request_id
     assert told["why"] == "denied: it could not be put to anybody"
     await sink.close()
+
+
+# --- a call the chat's own reviewer refused -------------------------------------
+
+
+async def refused(
+    service: ApprovalService, channel, command="./release.sh", *, press="allow", **kwargs
+):
+    """The reviewer refuses a call, and a person answers the card about it."""
+    asking = asyncio.create_task(
+        ask(
+            service,
+            command,
+            **{"agent_approves": True, "refused_by_agent": True, "call_digest": "d1", **kwargs},
+        )
+    )
+    card = await card_out(channel)
+    await service._store.resolve(card.request_id, nonce=card.nonce, decision=Decision(press))
+    return await asking
+
+
+async def test_a_yes_to_a_refused_call_lets_that_call_through_once(tmp_path: Path) -> None:
+    """Auto mode refused a step at the desk and the phone heard nothing. Now it
+    is a card, though the chat approves for itself, and a yes is spent by the
+    one retry of it."""
+    channel = CountingChannel()
+    service, _, sink = build_service(tmp_path, channel=channel)
+    await sink.open()
+
+    answered = await refused(service, channel)
+    again = await ask(service, "./release.sh", agent_approves=True, call_digest="d1")
+    third = await ask(service, "./release.sh", agent_approves=True, call_digest="d1")
+
+    assert answered.decision is BridgeDecision.ALLOW
+    assert again.decision is BridgeDecision.ALLOW
+    assert third.decision is BridgeDecision.DEFER, "one yes, one run"
+    assert len(channel.sent) == 1
+    actions = [record.action for record in await sink.read_all()]
+    assert actions.count(AuditAction.ALLOWED_ONCE) == 1
+
+
+@pytest.mark.parametrize(
+    "other",
+    [{"call_digest": "d2"}, {"call_digest": None}, {"session_id": "ses_other"}, {"tool": "Write"}],
+    ids=["another call", "no digest", "another session", "another tool"],
+)
+async def test_a_yes_is_for_that_call_and_no_other(tmp_path: Path, other: dict) -> None:
+    channel = CountingChannel()
+    service, _, sink = build_service(tmp_path, channel=channel)
+    await sink.open()
+    await refused(service, channel)
+
+    outcome = await ask(
+        service, "./release.sh", **{"agent_approves": True, "call_digest": "d1", **other}
+    )
+
+    assert outcome.decision is BridgeDecision.DEFER
+
+
+async def test_a_no_to_a_refused_call_leaves_it_refused(tmp_path: Path) -> None:
+    channel = CountingChannel()
+    service, _, sink = build_service(tmp_path, channel=channel)
+    await sink.open()
+
+    answered = await refused(service, channel, press="deny")
+    again = await ask(service, "./release.sh", agent_approves=True, call_digest="d1")
+
+    assert answered.decision is BridgeDecision.DENY
+    assert again.decision is BridgeDecision.DEFER
+
+
+async def test_a_yes_nobody_used_runs_out(tmp_path: Path, monkeypatch) -> None:
+    channel = CountingChannel()
+    service, _, sink = build_service(tmp_path, channel=channel)
+    await sink.open()
+    monkeypatch.setattr("halyard.core.service.ALLOWED_ONCE_SECONDS", -1)
+    await refused(service, channel)
+
+    again = await ask(service, "./release.sh", agent_approves=True, call_digest="d1")
+
+    assert again.decision is BridgeDecision.DEFER
+
+
+async def test_a_yes_the_audit_log_cannot_take_runs_nothing(tmp_path: Path, monkeypatch) -> None:
+    channel = CountingChannel()
+    service, _, sink = build_service(tmp_path, channel=channel)
+    await sink.open()
+    await refused(service, channel)
+    recording = service._try_to_record
+
+    async def no_yes(record) -> bool:
+        return record.action is not AuditAction.ALLOWED_ONCE and await recording(record)
+
+    monkeypatch.setattr(service, "_try_to_record", no_yes)
+    again = await ask(service, "./release.sh", agent_approves=True, call_digest="d1")
+
+    assert again.decision is BridgeDecision.DEFER
+
+
+async def test_a_refused_call_is_a_card_whatever_the_rules_let_through(tmp_path: Path) -> None:
+    """`runs:` was written for calls nobody objected to."""
+    project = a_project(tmp_path)
+    channel = CountingChannel()
+    service, _, sink = build_service(
+        tmp_path,
+        channel=channel,
+        allow_risk_at_or_below=RiskLevel.LOW,
+        runs_by_project={str(project): ("make test-fast",)},
+    )
+    await sink.open()
+
+    answered = await refused(service, channel, "make test-fast", project_dir=str(project))
+
+    assert answered.decision is BridgeDecision.ALLOW
+    assert len(channel.sent) == 1
+
+
+async def test_a_standing_refusal_and_a_pause_come_before_that_card(tmp_path: Path) -> None:
+    channel = CountingChannel()
+    gate = Gate()
+    service, _, sink = build_service(
+        tmp_path, channel=channel, refuse_agent_commits=True, gate=gate
+    )
+    await sink.open()
+
+    commit = await ask(service, "git commit -m x", refused_by_agent=True, call_digest="d1")
+    await gate.pause("tester")
+    paused = await ask(service, "./release.sh", refused_by_agent=True, call_digest="d1")
+
+    assert commit.decision is BridgeDecision.DENY
+    assert paused.decision is BridgeDecision.DEFER
+    assert channel.sent == []

@@ -968,3 +968,16 @@ def test_a_shell_only_matcher_from_before_is_corrected(tmp_path: Path) -> None:
 
     gated = "Bash|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*"
     assert read(project)["hooks"]["PreToolUse"][0]["matcher"] == gated
+
+
+def test_claude_code_is_wired_to_ask_about_what_auto_mode_refuses(tmp_path: Path) -> None:
+    project = repo(tmp_path)
+
+    wiring.wire(project, runtimes=(registry.get("claude-code"),))
+
+    written = json.loads((project / ".claude" / "settings.local.json").read_text())["hooks"]
+    [group] = written["PermissionDenied"]
+    assert group["matcher"] == written["PreToolUse"][0]["matcher"], "whatever the gate covers"
+    [hook] = group["hooks"]
+    assert hook["command"] == str(wiring.BRIDGE_DIR / "denied.py")
+    assert hook["timeout"] == 600, "as long as the gate waits"

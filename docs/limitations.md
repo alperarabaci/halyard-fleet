@@ -36,7 +36,10 @@ on it.
 - **A chat that approves for itself is left to it.** Codex's "approve for me" and
   Claude Code's auto mode were chosen in the chat, so their calls are not asked
   again on the phone: the runtime's own reviewer decides, and the audit log says
-  `call.left_to_agent`. A ZCode chat in "Ask before changes" or "Edit
+  `call.left_to_agent`. What Claude Code's auto mode **refuses** does reach the
+  phone, as a card that allows that one call once. The turn waits for the answer
+  as it does for any card, at the desk too: up to five minutes, and then the
+  refusal stands. A ZCode chat in "Ask before changes" or "Edit
   automatically" is left to its mode, and what the mode asks reaches the phone.
   Refusals such as `HALYARD_REFUSE_AGENT_COMMITS` still
   apply, and Halyard's own turns are always asked. `HALYARD_OVERRIDE_AGENT_APPROVALS:

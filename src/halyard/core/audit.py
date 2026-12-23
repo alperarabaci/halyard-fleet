@@ -66,6 +66,9 @@ class AuditAction(StrEnum):
     #: itself — Codex's "approve for me", Claude Code's auto mode. Nobody was
     #: asked here; what the agent's reviewer decided is the agent's to record.
     LEFT_TO_AGENT = "call.left_to_agent"
+    #: The same call again, let through because a person allowed it once after
+    #: the agent's own reviewer had refused it.
+    ALLOWED_ONCE = "call.allowed_once"
     #: An agent asked a person to choose between options, and a card went out.
     QUESTION_ASKED = "question.asked"
     #: A question was answered, or left to the terminal by the deadline.
@@ -291,6 +294,28 @@ def left_to_agent(
             **({"permission_mode": permission_mode} if permission_mode else {}),
             **({"hook_event": hook_event} if hook_event else {}),
         },
+    )
+
+
+def allowed_once(
+    *,
+    session_id: str,
+    agent_id: str,
+    project: str,
+    tool: str,
+    command: str,
+    cwd: str,
+    now: datetime | None = None,
+) -> AuditRecord:
+    """A call its agent's own reviewer had refused, run on a person's one yes."""
+    return AuditRecord(
+        action=AuditAction.ALLOWED_ONCE,
+        recorded_at=now or _default_clock(),
+        actor="person",
+        session_id=session_id,
+        agent_id=agent_id,
+        project=project,
+        detail={"tool": tool, "command": command, "cwd": cwd},
     )
 
 

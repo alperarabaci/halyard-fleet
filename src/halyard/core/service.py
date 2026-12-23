@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +33,7 @@ from halyard.core.approvals import (
 from halyard.core.audit import (
     AuditLog,
     agent_message,
+    allowed_once,
     approval_requested,
     approval_resolved,
     bridge_error,
@@ -55,6 +57,11 @@ logger = logging.getLogger(__name__)
 #: How long the answer to a card with no deadline is kept for the call that
 #: asks it again. Comfortably longer than a bridge waits between two calls.
 ANSWER_KEPT_SECONDS = 600
+
+#: How long a yes to a call the agent's own reviewer refused waits for the
+#: agent to try it again. Measured, that takes seconds; a model thinking hard
+#: takes longer, and a yes left lying about is worth less every minute.
+ALLOWED_ONCE_SECONDS = 300
 
 
 def project_name(project_dir: str | None, cwd: str | None, configured: str) -> str:
@@ -623,6 +630,10 @@ class ApprovalService:
         #: question can be dropped long before anybody answers; the same
         #: question asked again finds the card already out for it.
         self._waiting: dict[str, asyncio.Task[ApprovalOutcome]] = {}
+        #: Calls a person allowed after the agent's own reviewer refused them,
+        #: by session, tool and a digest of the whole call, until when each
+        #: may still be spent. In memory only: a restart forgets a yes.
+        self._allowed_once: dict[tuple[str, str, str], float] = {}
         #: Cards being closed beside their answers — see `_card_ended`.
         self._closing: set[asyncio.Task] = set()
         # Each configured project's `runs:`, by where the project is — every
@@ -762,6 +773,8 @@ class ApprovalService:
         permission_mode: str | None = None,
         hook_event: str | None = None,
         agent_approves: bool = False,
+        refused_by_agent: bool = False,
+        call_digest: str | None = None,
     ) -> ApprovalOutcome:
         """Ask for permission, and answer. Never raises."""
         try:
@@ -784,6 +797,8 @@ class ApprovalService:
                 permission_mode=permission_mode,
                 hook_event=hook_event,
                 agent_approves=agent_approves,
+                refused_by_agent=refused_by_agent,
+                call_digest=call_digest,
             )
         except Exception:
             # The outer net. Anything not handled below still has to come out of
@@ -854,6 +869,8 @@ class ApprovalService:
         permission_mode: str | None = None,
         hook_event: str | None = None,
         agent_approves: bool = False,
+        refused_by_agent: bool = False,
+        call_digest: str | None = None,
     ) -> ApprovalOutcome:
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
@@ -918,6 +935,26 @@ class ApprovalService:
                 reason="Halyard is paused; this was not relayed for approval.",
             )
 
+        # A person already said yes to this very call, after the chat's own
+        # reviewer had refused it: once, and only once it is written down.
+        # Left to the reviewer again it would be refused again — measured.
+        if not refused_by_agent and self._take_allowed_once(session_id, tool, call_digest):
+            shown = self._redactor.prepare(command).full
+            if await self._try_to_record(
+                allowed_once(
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    project=project,
+                    tool=tool,
+                    command=shown,
+                    cwd=cwd or project_dir or "",
+                )
+            ):
+                return ApprovalOutcome(
+                    decision=BridgeDecision.ALLOW,
+                    reason="Allowed by a person for this one call.",
+                )
+
         # The chat approves for itself — the person chose that there, Codex's
         # "approve for me" or Claude Code's auto mode — so this is left to it,
         # as a pause leaves everything. A ZCode chat is left to its mode, whose
@@ -927,6 +964,7 @@ class ApprovalService:
         # `HALYARD_OVERRIDE_AGENT_APPROVALS` puts every call back here.
         if (
             agent_approves
+            and not refused_by_agent
             and not self._override_agent_approvals
             and self._registry.own(session_id) is None
         ):
@@ -974,16 +1012,22 @@ class ApprovalService:
             file_paths=file_paths,
         )
         # A grant goes through only once it is written down: one the audit log
-        # could not take is a card instead.
-        if grant is not None and await self._recorded(
-            grant,
-            session_id=session_id,
-            agent_id=agent_id,
-            project=project,
-            tool=tool,
-            matched=classification.matched,
-            command=prepared.full,
-            cwd=cwd or project_dir or "",
+        # could not take is a card instead. And never for a call the agent's
+        # own reviewer refused: a rule written for calls nobody objected to is
+        # not an answer to an objection, so a person gives it.
+        if (
+            grant is not None
+            and not refused_by_agent
+            and await self._recorded(
+                grant,
+                session_id=session_id,
+                agent_id=agent_id,
+                project=project,
+                tool=tool,
+                matched=classification.matched,
+                command=prepared.full,
+                cwd=cwd or project_dir or "",
+            )
         ):
             self._uncarded(
                 session_id=session_id,
@@ -1019,6 +1063,11 @@ class ApprovalService:
             hook_event=(hook_event or None) and hook_event[:64],
         )
 
+        if refused_by_agent:
+            outcome = await self._carry(request)
+            if outcome.allowed and call_digest:
+                self._allow_once(session_id, tool, call_digest)
+            return outcome
         if request.expires_at is not None:
             return await self._carry(request)
         # No deadline, so the call that carried the question may be dropped
@@ -1034,6 +1083,20 @@ class ApprovalService:
             )
         )
         return await asyncio.shield(waiting)
+
+    def _allow_once(self, session_id: str, tool: str, digest: str) -> None:
+        """Remember a person's yes to a refused call, for the one retry of it."""
+        now = time.monotonic()
+        self._allowed_once = {k: until for k, until in self._allowed_once.items() if until > now}
+        self._allowed_once[(session_id, tool, digest)] = now + ALLOWED_ONCE_SECONDS
+
+    def _take_allowed_once(self, session_id: str, tool: str, digest: str | None) -> bool:
+        """Whether this very call was allowed once and not yet run. Asking
+        spends it, so nothing runs twice on one yes."""
+        if not digest:
+            return False
+        until = self._allowed_once.pop((session_id, tool, digest), None)
+        return until is not None and until > time.monotonic()
 
     def _uncarded(
         self,
