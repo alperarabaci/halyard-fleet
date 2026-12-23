@@ -570,3 +570,35 @@ def test_after_a_script_each_star_is_one_word_and_nothing_more(command: str, pro
     expand, nothing outside the project, no other script, no setting in front,
     and no shell around it. A script's arguments are its own language."""
     assert not ran(command, project, ANY_BASE)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rev-parse HEAD HEAD^{tree}",
+        "git log @{u}..HEAD --oneline",
+        "git stash show stash@{0}",
+        "git rev-parse v1^{} && git status --short",
+        'git diff "HEAD^{tree}" -- src',
+    ],
+)
+def test_the_braces_in_a_git_revision_are_not_a_group(command: str, project: Path) -> None:
+    """A shell passes them on as they are. Read as grouping, they put 4 of 14
+    inspection reads on a card."""
+    assert allowed(command, project)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{ ls; }",
+        "cat src/{x,y}.py",
+        "git show HEAD^{1..3}",
+        "git show @{a,b}",
+        "git show HEAD^{tree",
+        "git show HEAD^{$(id)}",
+        "git show HEAD^{tree}; { ls; }",
+    ],
+)
+def test_braces_a_shell_acts_on_still_ask(command: str, project: Path) -> None:
+    assert not allowed(command, project)

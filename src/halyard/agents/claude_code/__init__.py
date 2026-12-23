@@ -196,6 +196,11 @@ RUNTIME = RuntimeSpec(
             # the summary proceeds without a record, the safe direction.
             ("PreCompact", None, "compaction.py", 180),
             ("SessionStart", None, "compaction.py", 15),
+            # Auto mode refusing a call, which used to be said at the desk and
+            # nowhere else. `Bash` stands for the gate's own matcher, and the
+            # wait is the gate's: Claude Code holds the turn for the answer,
+            # measured on 2.1.355.
+            ("PermissionDenied", "Bash", "denied.py", 600),
         ),
         # The whole directory, not the two settings files: one line there
         # (`disableAllHooks`) takes the gate off, and the scripts a project's

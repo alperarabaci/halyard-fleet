@@ -6272,3 +6272,85 @@ async def test_what_only_says_how_a_transition_is_getting_on_rings_only_when_ask
         assert silent == [*started, *progress]
     else:
         assert silent == []
+
+
+# --- an inspection's own time, without its waits on cards ---------------------
+
+
+class Slow:
+    """A runtime that takes `seconds` to answer, after opening `cards` cards
+    under the turn's id — and leaves them open while it works."""
+
+    def __init__(self, channel, runner, seconds: float, *, cards: int = 0) -> None:
+        self.channel = channel
+        self.seconds = seconds
+        self.cards = cards
+        self.cancelled = False
+        self.timeout: float | None = None
+        runner.ask = self.ask
+
+    async def ask(self, text: str, **kwargs) -> str | None:
+        from halyard.core.events import RiskLevel
+
+        self.timeout = kwargs.get("timeout")
+
+        for number in range(self.cards):
+            request = await self.channel._store.create(
+                session_id=kwargs["session_id"],
+                agent_id="claude-code",
+                project="alpha-engine",
+                tool="Bash",
+                command_summary=f"cat {number}",
+                command_full=f"cat {number}",
+                risk=RiskLevel.HIGH,
+            )
+            await self.channel.send_approval_request(request)
+        try:
+            await asyncio.sleep(self.seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return "proof · no finding"
+
+
+async def test_an_inspection_out_of_its_own_time_is_stopped_and_unmeasured(
+    tmp_path: Path, wired, monkeypatch
+) -> None:
+    from halyard.channels.telegram import adapter
+
+    monkeypatch.setattr(adapter, "INSPECTION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapter, "INSPECTION_TICK_SECONDS", 0.02)
+    channel, api, runner, repo = wired
+    inspections_in(channel, repo, tmp_path, proof="# proof")
+    slow = Slow(channel, runner, 5)
+
+    await channel._handle_callback(pressed_inspection("proof"))
+    await settled(channel)
+
+    assert slow.cancelled, "its turn is ended, not left running"
+    assert any("unmeasured — the model did not answer" in sent["text"] for sent in api.sent)
+
+
+async def test_time_spent_waiting_on_its_card_is_not_the_inspection_s(
+    tmp_path: Path, wired, monkeypatch
+) -> None:
+    """Measured: three inspections each spent about two minutes of their ten
+    on cards, and one ran out of time while still reading. Here it takes twice
+    its time with a card open throughout, and still answers."""
+    from halyard.channels.telegram import adapter
+
+    monkeypatch.setattr(adapter, "INSPECTION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapter, "INSPECTION_TICK_SECONDS", 0.02)
+    channel, api, runner, repo = wired
+    inspections_in(channel, repo, tmp_path, proof="# proof")
+    slow = Slow(channel, runner, 0.4, cards=1)
+
+    await channel._handle_callback(pressed_inspection("proof"))
+    await settled(channel)
+
+    assert not slow.cancelled
+    # The runtime's own bound would otherwise end the turn at the same ten
+    # minutes, cards and all.
+    assert slow.timeout is not None and slow.timeout >= adapter.INSPECTION_CEILING_SECONDS
+    assert not any("unmeasured" in sent["text"] for sent in api.sent)
+    assert any(sent["text"].startswith("<b>proof</b> · ") for sent in api.sent)

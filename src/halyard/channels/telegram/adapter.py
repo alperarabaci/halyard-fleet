@@ -229,10 +229,19 @@ MESSAGE_TIMEOUT_SECONDS = 120.0
 #: here for the reason `MESSAGE_MODEL` is. One turn per inspection.
 INSPECTION_MODEL = "sonnet"
 
-#: How long one inspection may take. It reads a whole report and may run what the
-#: report says was run, each command waiting on a tap first — the bound
-#: `validate:` has, for the same kind of work.
+#: How long one inspection may take of its own time. It reads a whole report and
+#: may run what the report says was run — the bound `validate:` has, for the same
+#: kind of work. A command it asks to run waits on a tap first, and that wait is
+#: not counted: measured on one close, three inspections each spent about two
+#: minutes of their ten on cards, and one ran out while it was still reading.
 INSPECTION_TIMEOUT_SECONDS = 600.0
+
+#: How often an inspection's clock looks at whether one of its cards is open.
+INSPECTION_TICK_SECONDS = 1.0
+
+#: How long its runtime may run the turn in all, cards included: a net under
+#: the clock above, for a turn that waits on card after card.
+INSPECTION_CEILING_SECONDS = 3600.0
 
 #: How long a reply waits for its project's files to be read. A local
 #: repository answers in well under a second, and one that does not costs the
@@ -776,6 +785,38 @@ class _Inspecting:
             if self._status is not None:
                 await self._status.inspection_answered()
 
+    async def _within(self, running: _Inspection, budget: float) -> str | None:
+        """The turn's answer, or None once it has used `budget` seconds of its
+        own time and been stopped.
+
+        Its own time leaves out every stretch one of its cards spends open: the
+        inspection is waiting on a person then, not working, and a slow tap
+        should not cost it its answer. Looked at every `INSPECTION_TICK_SECONDS`.
+        A Stop, or the caller giving up, still ends the turn at once.
+        """
+        loop = asyncio.get_running_loop()
+        spent, last = 0.0, loop.time()
+        try:
+            while spent < budget:
+                wait = max(min(INSPECTION_TICK_SECONDS, budget - spent), 0.001)
+                try:
+                    return await asyncio.wait_for(asyncio.shield(running.turn), timeout=wait)
+                except TimeoutError:
+                    pass
+                now = loop.time()
+                if not await self._channel._waiting_on_a_person(running.sessions):
+                    spent += now - last
+                last = now
+        except asyncio.CancelledError:
+            if not running.turn.done():
+                running.turn.cancel()
+            raise
+        running.turn.cancel()
+        with contextlib.suppress(BaseException):
+            await running.turn
+        logger.warning("Inspection %s used its %.0fs; giving up on it", running.name, budget)
+        return None
+
     async def _asked(
         self,
         text: str,
@@ -820,7 +861,9 @@ class _Inspecting:
             asyncio.ensure_future(
                 runner.ask(
                     text,
-                    timeout=timeout,
+                    # The runtime's own bound is only a net: the inspection's
+                    # time is kept below, without the waits on its cards.
+                    timeout=max(timeout, INSPECTION_CEILING_SECONDS),
                     model=model,
                     cwd=cwd,
                     edits=edits,
@@ -839,7 +882,7 @@ class _Inspecting:
         self._channel._inspecting[session] = running
         logger.info("Inspection %s runs as session %s", running.name, session)
         try:
-            return await running.turn
+            return await self._within(running, timeout)
         except asyncio.CancelledError:
             if running.stopped_by is None:
                 raise
@@ -1365,6 +1408,10 @@ class TelegramChannel:
         if running is not None:
             return running
         return next((r for r in self._inspecting.values() if session_id in r.sessions), None)
+
+    async def _waiting_on_a_person(self, sessions: set[str]) -> bool:
+        """Whether a card one of these sessions opened is still waiting for a tap."""
+        return any(request.session_id in sessions for request in await self._store.list_open())
 
     async def _inspection_ended(self, running: _Inspection) -> inspecting.Trace:
         """Close every card an inspection that has ended still has open, and

@@ -960,3 +960,22 @@ def test_upkeep_gemini_model_is_a_failure_in_doctor() -> None:
     assert len(lines) == 1
     assert lines[0].startswith(doctor.FAIL)
     assert "upkeep runs-advice: gemini-3-pro runs on Antigravity" in lines[0]
+
+
+def test_a_hook_added_since_a_project_was_wired_is_said(tmp_path: Path) -> None:
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".claude").mkdir()
+    hooks = {
+        event: [{"hooks": [{"type": "command", "command": str(doctor.BRIDGE_DIR / script)}]}]
+        for event, script in (("PreToolUse", "hook.sh"), ("Stop", "relay.py"))
+    }
+    (tmp_path / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": hooks}))
+    seat = Seat("drv", "claude-code", "a-session", None, Role.DRIVER)
+
+    lines, problems = doctor._check_gated_project("drv", None, seat, str(tmp_path))
+
+    assert problems == 0
+    assert any("no PermissionDenied hook — `halyard wire` adds it" in line for line in lines)

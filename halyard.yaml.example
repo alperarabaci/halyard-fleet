@@ -91,8 +91,9 @@ settings:
   # HALYARD_ALLOW_RISK_AT_OR_BELOW: low
 
   # A chat that approves for itself — Codex's "approve for me", Claude Code's
-  # auto mode — is left to it: its own reviewer decides, nothing reaches the
-  # phone, and the audit log says so. Set this to decide every call here anyway.
+  # auto mode — is left to it: its own reviewer decides, and the audit log says
+  # so. Only what auto mode refuses reaches the phone. Set this to decide every
+  # call here anyway.
   # HALYARD_OVERRIDE_AGENT_APPROVALS: true
 
   # Keep every inspection run in the database — what the model was given, word

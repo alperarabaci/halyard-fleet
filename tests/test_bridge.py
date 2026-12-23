@@ -160,7 +160,10 @@ def test_the_payload_is_forwarded_without_being_reinterpreted() -> None:
         "hook_event": "PreToolUse",
         # Asked of the person in this chat, so Halyard decides.
         "agent_approves": False,
+        # Which call this is, for a yes given to it and no other.
+        "call_digest": received[0]["call_digest"],
     }
+    assert len(received[0]["call_digest"]) == 64
 
 
 def test_a_tool_without_a_command_is_described_rather_than_dropped() -> None:
@@ -1474,3 +1477,91 @@ def test_an_unreachable_control_plane_leaves_the_question_to_the_terminal() -> N
 
     assert result.stdout == ""
     assert result.returncode == 64
+
+
+# --- a call auto mode refused -------------------------------------------------
+
+DENIED = REPO / "bridge" / "denied.py"
+
+DENIED_PAYLOAD = {
+    **PAYLOAD,
+    "hook_event_name": "PermissionDenied",
+    "permission_mode": "auto",
+    "tool_name": "Bash",
+    "tool_input": {"command": "./release.sh", "description": "Release"},
+    "reason": "[Destructive or Unwanted Actions] It deploys.",
+}
+
+
+def test_a_yes_to_a_refused_call_tells_the_model_to_try_it_again() -> None:
+    with control_plane(body={"decision": "allow", "reason": "ok"}) as (url, received):
+        decision = decision_of(run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url))
+
+    assert decision == {"hookEventName": "PermissionDenied", "retry": True}
+    [asked] = received
+    assert asked["refused_by_agent"] is True
+    assert asked["command"] == "./release.sh"
+    assert asked["asks"] == ("run it once — auto mode refused it: Destructive or Unwanted Actions")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"body": {"decision": "deny"}},
+        {"body": {"decision": "defer"}},
+        {"body": {}},
+        {"raw": b"not json"},
+        {"status": 500, "body": {"decision": "allow"}},
+    ],
+    ids=["no", "paused", "empty", "unreadable", "error"],
+)
+def test_anything_but_a_yes_leaves_the_call_refused(answer: dict) -> None:
+    with control_plane(**answer) as (url, _):
+        result = run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url)
+
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+def test_a_refused_call_stays_refused_with_nothing_listening() -> None:
+    result = run(DENIED, DENIED_PAYLOAD, HALYARD_URL="http://127.0.0.1:9")
+
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"reason": "Classifier unavailable"},
+        {"reason": "Auto mode could not evaluate this action and is blocking it for safety"},
+        {"hook_event_name": "PreToolUse"},
+    ],
+)
+def test_a_refusal_no_yes_could_undo_asks_nobody(changed: dict) -> None:
+    """Claude Code ignores `retry` for a refusal with no verdict."""
+    with control_plane(body={"decision": "allow"}) as (url, received):
+        result = run(DENIED, {**DENIED_PAYLOAD, **changed}, HALYARD_URL=url)
+
+    assert result.stdout == ""
+    assert received == []
+
+
+def test_the_retry_is_known_as_the_same_call_and_anything_else_is_not() -> None:
+    """Through both hooks: the refusal's card and the gate's own question."""
+    same = {"command": "./release.sh", "description": "Try again", "timeout": 60000}
+    calls = [
+        same,
+        {**same, "command": "./release.sh --force"},
+        {**same, "dangerouslyDisableSandbox": True},
+    ]
+    with control_plane(body={"decision": "defer"}) as (url, received):
+        run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url)
+        for tool_input in calls:
+            run(
+                BRIDGE,
+                {**DENIED_PAYLOAD, "hook_event_name": "PreToolUse", "tool_input": tool_input},
+                HALYARD_URL=url,
+            )
+
+    refused, retried, forced, unsandboxed = [asked["call_digest"] for asked in received]
+    assert refused == retried
+    assert len({refused, forced, unsandboxed}) == 3

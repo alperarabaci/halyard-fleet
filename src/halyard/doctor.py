@@ -655,6 +655,11 @@ def _check_gated_project(label: str, ref, seat, directory: str) -> tuple[list[st
         lines.append(f"{FAIL}        no PreToolUse hook — approvals will never be asked for")
     if "Stop" not in seen_events:
         lines.append(f"{WARN}        no Stop hook — replies will not reach the channel")
+    # What this runtime is wired with beside those two. A project wired by an
+    # older release lacks whatever was added since, and says nothing of it.
+    for event, *_ in spec.hooks.extra if spec is not None else ():
+        if event not in seen_events:
+            lines.append(f"{WARN}        no {event} hook — `halyard wire` adds it")
 
     if spec is not None and spec.check_wired is not None:
         # Whether these hooks will actually run is the runtime's own question.
@@ -733,13 +738,29 @@ def check_service_path(plist: Path) -> tuple[list[str], int]:
     where = (document.get("EnvironmentVariables") or {}).get("PATH") or ""
     directories = [Path(part) for part in where.split(":") if part]
 
+    # An agent installed before it said `Interactive` is throttled by launchd,
+    # and so is every command it starts: a test suite from the phone runs
+    # several times slower than in a terminal, and nothing else says why.
+    throttled = (
+        []
+        if document.get("ProcessType") == "Interactive"
+        else [
+            f"{WARN}the service runs with launchd's CPU and I/O limits, and so does",
+            "        every command it starts — reinstall it to lift them:",
+            "        halyard service install",
+        ]
+    )
+
     missing = []
     for tool in SERVICE_NEEDS:
         if not any((d / tool).is_file() and os.access(d / tool, os.X_OK) for d in directories):
             missing.append(tool)
 
     if not missing:
-        return [f"{OK}the service can find {', '.join(SERVICE_NEEDS)} on its own PATH"], 0
+        return [
+            f"{OK}the service can find {', '.join(SERVICE_NEEDS)} on its own PATH",
+            *throttled,
+        ], 0
 
     lines = [f"{FAIL}the service cannot find {', '.join(missing)} on its own PATH"]
     lines.append("        Halyard runs anyway — it is started by absolute path — but every")
@@ -749,7 +770,7 @@ def check_service_path(plist: Path) -> tuple[list[str], int]:
         lines.append(f"        this shell finds {tool} at {found or 'nowhere either'}")
     lines.append(f"        the agent's PATH is {where}")
     lines.append("        halyard service install     (rewrites it from what is here now)")
-    return lines, 1
+    return lines + throttled, 1
 
 
 def check_service_log(path: Path) -> tuple[list[str], int]:
@@ -1016,6 +1037,7 @@ def run() -> int:
         ("permission_hook.sh", True),
         ("hook_bridge.py", True),
         ("relay.py", False),
+        ("denied.py", False),
         ("sidecar.py", False),
     ):
         path = BRIDGE_DIR / name

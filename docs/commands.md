@@ -88,6 +88,12 @@ the branch at a remote you control; `install` prints which one. `uninstall` and
 `status` do what they say. macOS only — on Linux, run `halyard serve` under a
 systemd unit.
 
+The agent is marked `Interactive`, so launchd does not throttle it. A job with
+no type gets CPU and I/O limits, and so does everything it starts: a test suite
+run from the phone took several times as long as in a terminal. An agent
+installed by an older release keeps those limits until `halyard service install`
+runs again; `halyard doctor` says so.
+
 ---
 
 [← Back to the README](../README.md)

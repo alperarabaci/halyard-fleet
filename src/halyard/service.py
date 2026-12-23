@@ -179,6 +179,14 @@ def render_plist(repo: Path, git: str, uv: str, log: Path) -> bytes:
     starting it. A `PATH` built by `_path_for`, because launchd's own is
     `/usr/bin:/bin` and nothing this service or the commands it runs need is
     on it.
+
+    `ProcessType` `Interactive`, because launchd throttles the CPU and I/O of
+    a job that names no type (`man launchd.plist`), and everything this service
+    starts inherits it. What it starts is what somebody asked for from a phone
+    — a test suite, a transition's commands — and should run as fast as it
+    would in their terminal. Measured on one project: a suite that took about a
+    minute in a terminal took four and a half to five and a half under the
+    service, and a backend import twice as long.
     """
     document = {
         "Label": LABEL,
@@ -186,6 +194,7 @@ def render_plist(repo: Path, git: str, uv: str, log: Path) -> bytes:
         "WorkingDirectory": str(repo),
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ProcessType": "Interactive",
         "StandardOutPath": str(log),
         "StandardErrorPath": str(log),
         "EnvironmentVariables": {
@@ -204,9 +213,13 @@ def domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-#: How many times to retry a bootstrap that lost the race with its own teardown.
-BOOTSTRAP_ATTEMPTS = 10
-BOOTSTRAP_PAUSE_SECONDS = 0.2
+#: How many times to retry a bootstrap that lost the race with its own teardown,
+#: and how long apart: thirty seconds in all. The old service can take most of
+#: that to go, because it finishes the requests it holds first, and a runtime's
+#: helper long-polling the outbox holds one for up to 25 seconds. Two seconds
+#: was enough before that, and then left the service unloaded and the gate down.
+BOOTSTRAP_ATTEMPTS = 60
+BOOTSTRAP_PAUSE_SECONDS = 0.5
 
 
 def _bootstrap(path: Path) -> subprocess.CompletedProcess[str]:
