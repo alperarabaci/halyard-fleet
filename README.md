@@ -4,6 +4,8 @@
 
 # Halyard Fleet
 
+**Decelerate agents, accelerate delivery**
+
 [![CI](https://github.com/alperarabaci/halyard-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/alperarabaci/halyard-fleet/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
@@ -37,6 +39,12 @@ for automated use.
 </p>
 
 ## Why it exists
+
+Agents left to run at full speed jam on their own work: unreviewed changes, repeated
+mistakes, wrong turns nobody caught. Halyard slows them down where a decision is needed,
+so what they deliver arrives sooner.
+[Sample 08](samples/08-three-agents/README.md#why-it-takes-three-agents-and-a-guard) shows
+it: three agents, with a guard, tests and inspections at the hand-overs.
 
 Remote desktops and mobile IDEs move *the machine* to your phone. Halyard moves *the
 decisions* instead.
