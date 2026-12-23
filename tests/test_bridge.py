@@ -160,7 +160,10 @@ def test_the_payload_is_forwarded_without_being_reinterpreted() -> None:
         "hook_event": "PreToolUse",
         # Asked of the person in this chat, so Halyard decides.
         "agent_approves": False,
+        # Which call this is, for a yes given to it and no other.
+        "call_digest": received[0]["call_digest"],
     }
+    assert len(received[0]["call_digest"]) == 64
 
 
 def test_a_tool_without_a_command_is_described_rather_than_dropped() -> None:
@@ -1002,11 +1005,10 @@ def antigravity_transcript(tmp_path: Path, records: list[dict]) -> Path:
     return path
 
 
-def antigravity_stop(transcript: Path) -> dict:
+def antigravity_stop(transcript: Path, *, termination: str | None = "NO_TOOL_CALL") -> dict:
     """The documented Stop payload. Note there is no message field in it."""
-    return {
+    payload = {
         "executionNum": 1,
-        "terminationReason": "model_stop",
         "error": "",
         "fullyIdle": True,
         "conversationId": "conv-1",
@@ -1014,6 +1016,9 @@ def antigravity_stop(transcript: Path) -> dict:
         "transcriptPath": str(transcript),
         "modelName": "auto",
     }
+    if termination is not None:
+        payload["terminationReason"] = termination
+    return payload
 
 
 def test_the_relay_reads_antigravitys_reply_from_its_transcript(tmp_path: Path) -> None:
@@ -1084,6 +1089,182 @@ def test_a_turn_that_said_nothing_is_not_relayed(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert received == []
+
+
+def test_antigravity_s_stop_while_its_work_goes_on_says_so(tmp_path: Path) -> None:
+    """It stops to wait for a command it left running and goes on when that
+    ends. The words are its own, and not yet its answer."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for tests."}]
+    )
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay({**antigravity_stop(transcript), "fullyIdle": False}, HALYARD_URL=url)
+        run_relay(antigravity_stop(transcript), HALYARD_URL=url)
+
+    assert [body["text"] for body in received] == ["Waiting for tests."] * 2
+    assert received[0]["still_working"] is True
+    assert "still_working" not in received[1]
+
+
+def test_a_subagent_s_stop_is_not_the_conversation_s_reply(tmp_path: Path) -> None:
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "found it"}]
+    )
+    stop = antigravity_stop(transcript)
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay({**stop, "rootConversationId": "conv-0"}, HALYARD_URL=url)
+        run_relay({**stop, "rootConversationId": "conv-1"}, HALYARD_URL=url)
+
+    assert [body["session_id"] for body in received] == ["conv-1"]
+    assert received[0]["text"] == "found it"
+
+
+@pytest.mark.parametrize("reason", ["ERROR", "MAX_INVOCATIONS", "SOMETHING_NEW"])
+def test_an_antigravity_turn_that_stopped_without_a_reply_says_why(
+    tmp_path: Path, reason: str
+) -> None:
+    """Skipped in silence, it looked from the phone like a turn still going.
+    There is no `text`: what went wrong must never be taken for a reply."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "stale reply"}]
+    )
+    stop = {**antigravity_stop(transcript, termination=reason), "error": "503 overloaded"}
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay(stop, HALYARD_URL=url)
+
+    [body] = received
+    assert (body["stopped"], body["error"]) == (reason, "503 overloaded")
+    assert "text" not in body
+
+
+@pytest.mark.parametrize("reason", ["USER_CANCELED"])
+def test_a_cancelled_antigravity_turn_says_nothing(tmp_path: Path, reason: str) -> None:
+    """Whoever cancelled it knows. It must not replay the previous turn's
+    `PLANNER_RESPONSE` from `transcript.jsonl` either; log the reason, exit 0."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "stale reply"}]
+    )
+    log_dir = tmp_path / "logs"
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        result = run_relay(
+            antigravity_stop(transcript, termination=reason),
+            HALYARD_URL=url,
+            HALYARD_BRIDGE_LOG_DIR=str(log_dir),
+        )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert received == []
+    logs = list(log_dir.glob("bridge-*.log"))
+    assert logs, "skipped termination should leave a note in the bridge log"
+    assert f"terminationReason={reason}" in logs[0].read_text(encoding="utf-8")
+
+
+def test_antigravity_missing_termination_reason_still_relays(tmp_path: Path) -> None:
+    """Payloads without `terminationReason` still relay as before."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}]
+    )
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        result = run_relay(antigravity_stop(transcript, termination=None), HALYARD_URL=url)
+
+    assert result.returncode == 0
+    assert received[0]["text"] == "ok"
+
+
+def test_antigravity_truncated_content_reads_untruncated_text_from_transcript_full(
+    tmp_path: Path,
+) -> None:
+    """When `transcript.jsonl` truncates `content`, `antigravity_reply` fetches
+    the matching `step_index` from sibling `transcript_full.jsonl`."""
+    sys.path.insert(0, str(REPO / "bridge"))
+    try:
+        import _settings
+    finally:
+        sys.path.remove(str(REPO / "bridge"))
+
+    transcript = antigravity_transcript(
+        tmp_path,
+        [
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 3, "content": "older"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 7,
+                "content": "short preview...",
+                "truncated_fields": ["content"],
+            },
+        ],
+    )
+    full_text = "Full untruncated final report.\n" + ("Detailed line.\n" * 200)
+    older = {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 3, "content": "older"}
+    (tmp_path / "transcript_full.jsonl").write_text(
+        json.dumps(older)
+        + "\n"
+        + json.dumps(
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 7, "content": full_text}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert _settings.antigravity_reply(str(transcript)) == full_text
+
+
+def test_antigravity_truncated_content_falls_back_when_transcript_full_is_missing(
+    tmp_path: Path,
+) -> None:
+    """If `transcript_full.jsonl` is absent, keep the truncated content rather
+    than dropping the reply."""
+    sys.path.insert(0, str(REPO / "bridge"))
+    try:
+        import _settings
+    finally:
+        sys.path.remove(str(REPO / "bridge"))
+
+    transcript = antigravity_transcript(
+        tmp_path,
+        [
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 7,
+                "content": "preview only",
+                "truncated_fields": ["content"],
+            }
+        ],
+    )
+
+    assert _settings.antigravity_reply(str(transcript)) == "preview only"
+
+
+def test_relay_logs_safe_one_line_note_on_connection_error_and_exits_zero(
+    tmp_path: Path,
+) -> None:
+    """Still fail-open (exit 0, empty stdout), but leave a content-free trace
+    in the bridge log when posting to the control plane fails."""
+    log_dir = tmp_path / "logs"
+    secret_text = "do-not-write-this-reply-to-bridge-log"
+    payload = {**STOP_PAYLOAD, "last_assistant_message": secret_text}
+
+    result = run_relay(
+        payload,
+        HALYARD_URL="http://127.0.0.1:1",
+        HALYARD_BRIDGE_LOG_DIR=str(log_dir),
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    logs = list(log_dir.glob("bridge-*.log"))
+    assert logs
+    logged = logs[0].read_text(encoding="utf-8")
+    assert "Stop relay failed:" in logged
+    assert secret_text not in logged
 
 
 # --- the context a card used to arrive without ---------------------------------
@@ -1209,6 +1390,8 @@ def test_an_answered_question_is_filled_into_the_tool_input() -> None:
     # The options the phone was offered were the ones the tool wrote.
     assert received[0]["options"][0]["label"] == "Red"
     assert received[0]["question"] == "Which is your favorite color?"
+    # A lone question keeps the shape every control plane takes.
+    assert "questions" not in received[0]
 
 
 def test_a_question_nobody_answered_defers_to_the_terminal() -> None:
@@ -1238,30 +1421,100 @@ def test_an_unanswered_question_through_the_wrapper_is_silence() -> None:
     assert result.stdout == ""
 
 
-def test_multiselect_is_left_to_the_terminal_without_asking() -> None:
+def test_a_question_taking_several_picks_goes_to_the_phone_saying_so() -> None:
     payload = json.loads(json.dumps(ASK_PAYLOAD))
     payload["tool_input"]["questions"][0]["multiSelect"] = True
 
+    with control_plane(body={"answer": "Red, Blue"}) as (url, received):
+        decision = decision_of(run(BRIDGE, payload, HALYARD_URL=url))
+
+    assert received[0]["multi_select"] is True
+    assert decision["updatedInput"]["answers"] == {"Which is your favorite color?": "Red, Blue"}
+
+
+def test_a_question_with_no_text_is_left_to_the_terminal_without_asking() -> None:
+    payload = json.loads(json.dumps(ASK_PAYLOAD))
+    payload["tool_input"]["questions"][0]["question"] = ""
+
     with control_plane(body={"answer": "Red"}) as (url, received):
         result = run(BRIDGE, payload, HALYARD_URL=url)
 
-    # Not something a row of single-choice buttons can honestly represent, so it
-    # never even reaches the phone.
+    # Nothing to key an answer by, and nothing to ask.
     assert result.returncode == 64
     assert received == []
 
 
-def test_more_than_one_question_is_left_to_the_terminal() -> None:
+def _with_a_second_question(**second) -> dict:
     payload = json.loads(json.dumps(ASK_PAYLOAD))
     payload["tool_input"]["questions"].append(
-        {"question": "And a shape?", "options": [{"label": "Round"}]}
+        {
+            "question": "And a shape?",
+            "header": "Shape",
+            "options": [{"label": "Round"}, {"label": "Square"}],
+            "multiSelect": False,
+            **second,
+        }
     )
+    return payload
 
-    with control_plane(body={"answer": "Red"}) as (url, received):
+
+def test_several_questions_go_to_the_phone_and_all_answers_come_back() -> None:
+    """Asked in one call, answered in one `answers` object keyed by each
+    question's text — measured on Claude Code 2.1.310, a typed answer too."""
+    answers = {"Which is your favorite color?": "Blue", "And a shape?": "a bit of both"}
+    with control_plane(body={"answers": answers}) as (url, received):
+        decision = decision_of(run(BRIDGE, _with_a_second_question(), HALYARD_URL=url))
+
+    assert decision["permissionDecision"] == "allow"
+    assert decision["updatedInput"]["answers"] == answers
+    # All of them in one request, in the order the tool wrote them.
+    assert [q["question"] for q in received[0]["questions"]] == [
+        "Which is your favorite color?",
+        "And a shape?",
+    ]
+    assert received[0]["questions"][1]["header"] == "Shape"
+    assert "question" not in received[0]
+
+
+def test_several_questions_with_one_left_unanswered_defer_to_the_terminal() -> None:
+    answers = {"Which is your favorite color?": "Blue"}
+    with control_plane(body={"answers": answers}) as (url, _):
+        result = run(BRIDGE, _with_a_second_question(), HALYARD_URL=url)
+
+    # Not half of them: the picker asks everything.
+    assert result.stdout == ""
+    assert result.returncode == 64
+
+
+def test_several_questions_nobody_answered_defer_to_the_terminal() -> None:
+    with control_plane(body={"answer": None, "answers": None}) as (url, _):
+        result = run(BRIDGE, _with_a_second_question(), HALYARD_URL=url)
+
+    assert result.stdout == ""
+    assert result.returncode == 64
+
+
+def test_a_question_taking_several_picks_among_several_goes_with_them() -> None:
+    answers = {"Which is your favorite color?": "Red", "And a shape?": "Round, Square"}
+    with control_plane(body={"answers": answers}) as (url, received):
+        decision = decision_of(
+            run(BRIDGE, _with_a_second_question(multiSelect=True), HALYARD_URL=url)
+        )
+
+    assert [q["multi_select"] for q in received[0]["questions"]] == [False, True]
+    assert decision["updatedInput"]["answers"] == answers
+
+
+def test_two_questions_with_the_same_text_go_to_the_control_plane_to_say_so() -> None:
+    """Their answers would share one key. The control plane tells the phone
+    and answers nothing, which leaves the call to the terminal."""
+    payload = _with_a_second_question(question="Which is your favorite color?")
+
+    with control_plane(body={"answer": None, "answers": None}) as (url, received):
         result = run(BRIDGE, payload, HALYARD_URL=url)
 
+    assert len(received[0]["questions"]) == 2
     assert result.returncode == 64
-    assert received == []
 
 
 def test_an_unreachable_control_plane_leaves_the_question_to_the_terminal() -> None:
@@ -1271,3 +1524,174 @@ def test_an_unreachable_control_plane_leaves_the_question_to_the_terminal() -> N
 
     assert result.stdout == ""
     assert result.returncode == 64
+
+
+# --- a call auto mode refused -------------------------------------------------
+
+DENIED = REPO / "bridge" / "denied.py"
+
+DENIED_PAYLOAD = {
+    **PAYLOAD,
+    "hook_event_name": "PermissionDenied",
+    "permission_mode": "auto",
+    "tool_name": "Bash",
+    "tool_input": {"command": "./release.sh", "description": "Release"},
+    "reason": "[Destructive or Unwanted Actions] It deploys.",
+}
+
+
+def test_a_yes_to_a_refused_call_tells_the_model_to_try_it_again() -> None:
+    with control_plane(body={"decision": "allow", "reason": "ok"}) as (url, received):
+        decision = decision_of(run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url))
+
+    assert decision == {"hookEventName": "PermissionDenied", "retry": True}
+    [asked] = received
+    assert asked["refused_by_agent"] is True
+    assert asked["command"] == "./release.sh"
+    assert asked["asks"] == ("run it once — auto mode refused it: Destructive or Unwanted Actions")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"body": {"decision": "deny"}},
+        {"body": {"decision": "defer"}},
+        {"body": {}},
+        {"raw": b"not json"},
+        {"status": 500, "body": {"decision": "allow"}},
+    ],
+    ids=["no", "paused", "empty", "unreadable", "error"],
+)
+def test_anything_but_a_yes_leaves_the_call_refused(answer: dict) -> None:
+    with control_plane(**answer) as (url, _):
+        result = run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url)
+
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+def test_a_refused_call_stays_refused_with_nothing_listening() -> None:
+    result = run(DENIED, DENIED_PAYLOAD, HALYARD_URL="http://127.0.0.1:9")
+
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"reason": "Classifier unavailable"},
+        {"reason": "Auto mode could not evaluate this action and is blocking it for safety"},
+        {"hook_event_name": "PreToolUse"},
+    ],
+)
+def test_a_refusal_no_yes_could_undo_asks_nobody(changed: dict) -> None:
+    """Claude Code ignores `retry` for a refusal with no verdict."""
+    with control_plane(body={"decision": "allow"}) as (url, received):
+        result = run(DENIED, {**DENIED_PAYLOAD, **changed}, HALYARD_URL=url)
+
+    assert result.stdout == ""
+    assert received == []
+
+
+def test_the_retry_is_known_as_the_same_call_and_anything_else_is_not() -> None:
+    """Through both hooks: the refusal's card and the gate's own question."""
+    same = {"command": "./release.sh", "description": "Try again", "timeout": 60000}
+    calls = [
+        same,
+        {**same, "command": "./release.sh --force"},
+        {**same, "dangerouslyDisableSandbox": True},
+    ]
+    with control_plane(body={"decision": "defer"}) as (url, received):
+        run(DENIED, DENIED_PAYLOAD, HALYARD_URL=url)
+        for tool_input in calls:
+            run(
+                BRIDGE,
+                {**DENIED_PAYLOAD, "hook_event_name": "PreToolUse", "tool_input": tool_input},
+                HALYARD_URL=url,
+            )
+
+    refused, retried, forced, unsandboxed = [asked["call_digest"] for asked in received]
+    assert refused == retried
+    assert len({refused, forced, unsandboxed}) == 3
+
+
+# --- a turn `/stop` was pressed for -------------------------------------------
+
+STOP_ASKED = REPO / "bridge" / "stop_asked.py"
+
+STEP_PAYLOAD = {
+    "hookEventName": "PreInvocation",
+    "invocationNum": 3,
+    "conversationId": "conv-1",
+    "rootConversationId": "conv-1",
+    "modelName": "gemini-4-neon-high",
+    "lastUserInput": "something private",
+}
+
+
+def test_a_turn_asked_to_stop_is_ended_before_the_model_is_called() -> None:
+    with control_plane(body={"stop": True}) as (url, received):
+        result = run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    # As documented for a `PreInvocation` that blocks. An unknown key at the top
+    # would make Antigravity drop the whole answer.
+    assert json.loads(result.stdout) == {
+        "injectSteps": [{"errorMessage": {"userMessage": "Stopped from the phone, with Halyard."}}],
+        "terminationBehavior": "terminate",
+    }
+    assert received == [
+        {"agent_id": "antigravity", "session_id": "conv-1", "first": False, "subagent": False}
+    ]
+
+
+def test_the_step_hook_says_what_the_control_plane_reads() -> None:
+    from halyard.api.app import TurnStepBody
+
+    with control_plane(body={"stop": False}) as (url, received):
+        run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    assert set(received[0]) == set(TurnStepBody.model_fields)
+
+
+@pytest.mark.parametrize(
+    ("changed", "told"),
+    [
+        ({"invocationNum": 0}, {"session_id": "conv-1", "first": True, "subagent": False}),
+        ({"conversationId": "sub-1"}, {"session_id": "conv-1", "first": False, "subagent": True}),
+        # Antigravity before 2.38.0 names no root.
+        (
+            {"rootConversationId": None},
+            {"session_id": "conv-1", "first": False, "subagent": False},
+        ),
+    ],
+    ids=["first", "subagent", "no-root"],
+)
+def test_a_step_says_whose_turn_it_is(changed: dict, told: dict) -> None:
+    with control_plane(body={"stop": False}) as (url, received):
+        result = run(STOP_ASKED, {**STEP_PAYLOAD, **changed}, HALYARD_URL=url)
+
+    assert json.loads(result.stdout) == {}
+    assert received == [{"agent_id": "antigravity", **told}]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"body": {}},
+        {"body": {"stop": "yes"}},
+        {"raw": b"not json"},
+        {"status": 500, "body": {"stop": True}},
+    ],
+    ids=["empty", "not-a-yes", "unreadable", "error"],
+)
+def test_anything_but_a_clear_stop_lets_the_turn_go_on(answer: dict) -> None:
+    with control_plane(**answer) as (url, _):
+        result = run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    assert (result.returncode, json.loads(result.stdout)) == (0, {})
+
+
+@pytest.mark.parametrize("payload", [STEP_PAYLOAD, {}, [], "not json"])
+def test_a_turn_goes_on_with_nothing_listening_or_nothing_to_read(payload: object) -> None:
+    result = run(STOP_ASKED, payload, HALYARD_URL="http://127.0.0.1:9")
+
+    assert (result.returncode, json.loads(result.stdout)) == (0, {})

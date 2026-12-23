@@ -413,6 +413,16 @@ def _one_shot_efforts(settings, projects) -> list[str]:
     ]
 
 
+def _refused(settings, projects, upkeep_jobs=None) -> list[str]:
+    """What will not run because it would put work, by itself, to a runtime
+    that refuses it: a fault to fix, though Halyard serves on without it. See
+    `halyard.unattended`."""
+    from halyard import unattended, upkeep
+
+    jobs = upkeep.load_all() if upkeep_jobs is None else upkeep_jobs
+    return [f"{FAIL}{sentence}" for sentence in unattended.refusals(settings, projects, jobs)]
+
+
 def _one_shot_models(settings, projects) -> tuple[list[str], int]:
     """Each model Halyard's own turns name that a runtime other than the
     default claims, and whether that runtime can run it here, at the effort
@@ -467,6 +477,7 @@ def _check_seat(
     seat,
     project_path: Path | None = None,
     settings=None,
+    health: dict | None = None,
 ) -> tuple[list[str], int]:
     """Everything one seat needs, checked against the runtime it actually is.
 
@@ -491,7 +502,10 @@ def _check_seat(
     # Can it be reached at all, before asking it anything. The runtime answers;
     # this only renders. Each of these checks was a branch here until the
     # package that knows the answer took it back.
-    reported, fatal = _render(spec.check_available, label, **spec.check_context(settings))
+    context = spec.check_context(settings)
+    if health is not None:
+        context["health"] = health
+    reported, fatal = _render(spec.check_available, label, **context)
     lines += reported
     if fatal:
         return lines, 1
@@ -587,7 +601,12 @@ def _check_gated_project(label: str, ref, seat, directory: str) -> tuple[list[st
     present = [f for f in settings_files if f.exists()]
     if not present:
         where = spec.hooks.settings if spec else "a hooks file"
-        lines.append(f"{FAIL}        no {where} — nothing is gating this project")
+        lacking = (
+            "its replies will not reach the channel"
+            if spec is not None and not spec.hooks.gate
+            else "nothing is gating this project"
+        )
+        lines.append(f"{FAIL}        no {where} — {lacking}")
         lines.append(f"                halyard wire {project_dir}")
         return lines, 1
 
@@ -623,11 +642,24 @@ def _check_gated_project(label: str, ref, seat, directory: str) -> tuple[list[st
                 note = "  (a different Halyard install)" if elsewhere else ""
                 lines.append(f"{OK}        {event} → {path.name}{note}")
 
-    if "PreToolUse" not in seen_events:
+    if spec is not None and not spec.hooks.gate:
+        # Its approvals are its own, by design: no gate is the right state,
+        # and one an older release wired is a second prompt for every call.
+        if "PreToolUse" in seen_events:
+            lines.append(f"{WARN}        a PreToolUse gate is wired, which {spec.human} asks")
+            lines.append("                again for anyway — `halyard wire` takes it off")
+        else:
+            lines.append(f"{OK}        approvals stay in {spec.human}'s own prompts")
+    elif "PreToolUse" not in seen_events:
         problems += 1
         lines.append(f"{FAIL}        no PreToolUse hook — approvals will never be asked for")
     if "Stop" not in seen_events:
         lines.append(f"{WARN}        no Stop hook — replies will not reach the channel")
+    # What this runtime is wired with beside those two. A project wired by an
+    # older release lacks whatever was added since, and says nothing of it.
+    for event, *_ in spec.hooks.extra if spec is not None else ():
+        if event not in seen_events:
+            lines.append(f"{WARN}        no {event} hook — `halyard wire` adds it")
 
     if spec is not None and spec.check_wired is not None:
         # Whether these hooks will actually run is the runtime's own question.
@@ -706,13 +738,29 @@ def check_service_path(plist: Path) -> tuple[list[str], int]:
     where = (document.get("EnvironmentVariables") or {}).get("PATH") or ""
     directories = [Path(part) for part in where.split(":") if part]
 
+    # An agent installed before it said `Interactive` is throttled by launchd,
+    # and so is every command it starts: a test suite from the phone runs
+    # several times slower than in a terminal, and nothing else says why.
+    throttled = (
+        []
+        if document.get("ProcessType") == "Interactive"
+        else [
+            f"{WARN}the service runs with launchd's CPU and I/O limits, and so does",
+            "        every command it starts — reinstall it to lift them:",
+            "        halyard service install",
+        ]
+    )
+
     missing = []
     for tool in SERVICE_NEEDS:
         if not any((d / tool).is_file() and os.access(d / tool, os.X_OK) for d in directories):
             missing.append(tool)
 
     if not missing:
-        return [f"{OK}the service can find {', '.join(SERVICE_NEEDS)} on its own PATH"], 0
+        return [
+            f"{OK}the service can find {', '.join(SERVICE_NEEDS)} on its own PATH",
+            *throttled,
+        ], 0
 
     lines = [f"{FAIL}the service cannot find {', '.join(missing)} on its own PATH"]
     lines.append("        Halyard runs anyway — it is started by absolute path — but every")
@@ -722,7 +770,7 @@ def check_service_path(plist: Path) -> tuple[list[str], int]:
         lines.append(f"        this shell finds {tool} at {found or 'nowhere either'}")
     lines.append(f"        the agent's PATH is {where}")
     lines.append("        halyard service install     (rewrites it from what is here now)")
-    return lines, 1
+    return lines + throttled, 1
 
 
 def check_service_log(path: Path) -> tuple[list[str], int]:
@@ -909,7 +957,7 @@ def run() -> int:
         print(line)
 
     for seat in seats if settings_ok else []:
-        lines, found = _check_seat(seat, where.get(seat.project), settings)
+        lines, found = _check_seat(seat, where.get(seat.project), settings, health=health)
         problems += found
         for line in lines:
             print(line)
@@ -974,6 +1022,9 @@ def run() -> int:
         problems += failed
         for line in said:
             print(line)
+        for line in _refused(settings, described):
+            problems += 1
+            print(line)
     for line in _runs(settings if settings_ok else None, described):
         print(line)
     for line in _forge_tokens(settings, described) if settings_ok else []:
@@ -986,6 +1037,9 @@ def run() -> int:
         ("permission_hook.sh", True),
         ("hook_bridge.py", True),
         ("relay.py", False),
+        ("denied.py", False),
+        ("stop_asked.py", False),
+        ("sidecar.py", False),
     ):
         path = BRIDGE_DIR / name
         if not path.exists():

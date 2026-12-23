@@ -53,8 +53,8 @@ SHELL_TOOLS = frozenset({"Bash", "bash", "exec_command", "exec", "shell", "run_c
 
 #: Written into the audit record of every command this let through, so a rule
 #: that later turns out wrong can be traced to the grants it made. `reads/2`
-#: added a project's `runs:`.
-VERSION = "reads/2"
+#: added a project's `runs:`, `reads/3` the braces in a git revision.
+VERSION = "reads/3"
 
 #: Files that may hold a secret. Asked about even inside the project.
 SENSITIVE = (
@@ -126,6 +126,12 @@ class _NotUnderstoodError(Exception):
 
 
 # --- parsing ------------------------------------------------------------------
+
+#: The braces git writes in a revision — `HEAD^{tree}`, `@{u}`, `stash@{0}` —
+#: which a shell passes on as they are: with no comma and no `..` inside there
+#: is nothing for it to expand. Read as grouping, they put 4 of 14 inspection
+#: reads on a card.
+_GIT_BRACES = re.compile(r"[\^@]\{[A-Za-z0-9_-]*\}")
 
 
 def _parse(command: str) -> list[_Part]:
@@ -204,6 +210,10 @@ def _parse(command: str) -> list[_Part]:
             i += 1
         elif ch == "`":
             raise _NotUnderstoodError("a command in backticks")
+        elif ch in "^@" and (braced := _GIT_BRACES.match(text, i)):
+            buffer.append(braced.group())
+            started = True
+            i = braced.end()
         elif ch in "(){}!":
             raise _NotUnderstoodError(f"`{ch}`, which groups or runs commands")
         elif ch in ";\n":

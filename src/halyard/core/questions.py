@@ -92,6 +92,25 @@ class QuestionRequest(BaseModel):
     tool_use_id: str | None = None
     role: Role | None = None
     session_name: str | None = None
+    #: Where this question stands among several asked in one call — `part` 2 of
+    #: `parts` 3 — or None for a question asked on its own. Claude Code can ask
+    #: up to four at once and waits for every answer together, so they go out
+    #: one after another under a single deadline; see `QuestionService.ask_several`.
+    part: int | None = None
+    parts: int | None = None
+    #: The agent lets the person pick more than one option. Answered with the
+    #: labels picked, in the order offered, joined by ", ".
+    multi_select: bool = False
+
+
+@dataclass(frozen=True)
+class Asked:
+    """One question of an `AskUserQuestion` call, as the agent wrote it."""
+
+    question: str
+    options: list[Choice]
+    header: str | None = None
+    multi_select: bool = False
 
 
 class QuestionResolution(BaseModel):
@@ -164,6 +183,11 @@ class QuestionStore:
     def ttl(self) -> timedelta:
         return self._ttl
 
+    def deadline(self) -> datetime:
+        """When a question opened now would expire: for several asked in one
+        call, which share it rather than each getting a fresh one."""
+        return self._clock() + self._ttl
+
     async def create(
         self,
         *,
@@ -177,19 +201,26 @@ class QuestionStore:
         role: Role | None = None,
         session_name: str | None = None,
         expires: bool = True,
+        part: int | None = None,
+        parts: int | None = None,
+        until: datetime | None = None,
+        multi_select: bool = False,
     ) -> QuestionRequest:
         """Open a new question, or return the one already open for this call.
 
         A retried hook call carrying a `tool_use_id` we already hold returns
         that question untouched, so a bridge that retried after the server had
         already handled it does not put two cards on the phone for one question.
+        The questions of one call share its `tool_use_id` and are told apart by
+        `part`. `until` is a deadline set by the caller, for those questions to
+        share; without it the question gets the store's own.
         """
         now = self._clock()
         async with self._lock:
             self._purge_expired_records(now)
 
             if tool_use_id is not None:
-                existing = self._find_open_by_tool_use_id(tool_use_id, now)
+                existing = self._find_open_by_tool_use_id(tool_use_id, part, now)
                 if existing is not None:
                     return existing.request
 
@@ -205,8 +236,11 @@ class QuestionStore:
                 tool_use_id=tool_use_id,
                 role=role,
                 session_name=session_name,
+                part=part,
+                parts=parts,
+                multi_select=multi_select,
                 created_at=now,
-                expires_at=now + self._ttl if expires else None,
+                expires_at=until if until is not None else (now + self._ttl if expires else None),
             )
             loop = asyncio.get_running_loop()
             self._pending[request.request_id] = _Pending(
@@ -343,10 +377,13 @@ class QuestionStore:
             pending.future.set_result(resolution)
         return resolution
 
-    def _find_open_by_tool_use_id(self, tool_use_id: str, now: datetime) -> _Pending | None:
+    def _find_open_by_tool_use_id(
+        self, tool_use_id: str, part: int | None, now: datetime
+    ) -> _Pending | None:
         for pending in self._pending.values():
             if (
                 pending.request.tool_use_id == tool_use_id
+                and pending.request.part == part
                 and pending.resolution is None
                 and not _expired(pending.request, now)
             ):

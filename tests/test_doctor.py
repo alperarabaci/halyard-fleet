@@ -12,6 +12,7 @@ README tells people to copy into `.env`.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 from halyard import doctor
@@ -820,3 +821,161 @@ def test_a_log_level_that_was_ignored_is_a_warning_in_doctor() -> None:
 
     [line] = doctor._ignored(typo)
     assert line.startswith(f"{doctor.WARN}HALYARD_LOG_LEVEL is 'DEBUGG', which is not a level")
+
+
+def test_a_gemini_model_for_halyard_s_own_turns_is_a_failure_in_doctor() -> None:
+    """Refused when Halyard starts, so doctor says it as a fault to fix: the
+    turns it names will not run."""
+    from halyard.core.config_file import projects_from_yaml
+
+    [project] = projects_from_yaml(
+        "projects:\n  alpha-engine:\n    inspections:\n"
+        "      proof: {file: NOTES/p.md, model: gemini-3-pro}\n"
+    )
+
+    lines = doctor._refused(one_shot_settings(commit_model="gemini-3-flash"), [project])
+
+    assert len(lines) == 2
+    assert all(line.startswith(doctor.FAIL) for line in lines)
+    assert "HALYARD_COMMIT_MODEL: gemini-3-flash runs on Antigravity" in lines[0]
+    assert "alpha-engine's inspection proof: gemini-3-pro runs on Antigravity" in lines[1]
+
+
+def test_models_on_other_runtimes_are_nothing_to_doctor() -> None:
+    assert doctor._refused(one_shot_settings(commit_model="haiku"), []) == []
+
+
+# --- a runtime whose approvals stay in its own prompts ------------------------
+
+
+def gated_check(tmp_path: Path, config: dict | None):
+    """`doctor`'s look at an Antigravity agent's project, with this hooks file."""
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if config is not None:
+        (tmp_path / ".agents").mkdir()
+        (tmp_path / ".agents" / "hooks.json").write_text(json.dumps(config))
+    seat = Seat("gdrv", "antigravity", "a-conversation", None, Role.DRIVER)
+    return doctor._check_gated_project("gdrv", None, seat, str(tmp_path))
+
+
+def test_antigravity_without_a_gate_is_how_it_should_be(tmp_path: Path) -> None:
+    relay = str(doctor.BRIDGE_DIR / "relay.py")
+
+    lines, problems = gated_check(tmp_path, {"halyard": {"Stop": [{"command": relay}]}})
+
+    assert problems == 0
+    assert any("approvals stay in Antigravity's own prompts" in line for line in lines)
+    assert not any("no PreToolUse hook" in line for line in lines)
+
+
+def test_a_gate_an_older_release_put_on_antigravity_is_a_warning(tmp_path: Path) -> None:
+    hook = str(doctor.BRIDGE_DIR / "hook.sh")
+    relay = str(doctor.BRIDGE_DIR / "relay.py")
+    config = {
+        "halyard": {
+            "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": hook}]}],
+            "Stop": [{"command": relay}],
+        }
+    }
+
+    lines, problems = gated_check(tmp_path, config)
+
+    assert problems == 0
+    assert any("`halyard wire` takes it off" in line for line in lines)
+
+
+def test_antigravity_with_no_hooks_file_is_missing_its_replies(tmp_path: Path) -> None:
+    lines, problems = gated_check(tmp_path, None)
+
+    assert problems == 1
+    assert any("its replies will not reach the channel" in line for line in lines)
+
+
+def test_doctor_reports_antigravity_sidecar_states_and_heartbeat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from halyard.agents.antigravity import sidecar
+    from halyard.agents.base import SessionRef
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    monkeypatch.setattr(
+        "halyard.agents.antigravity.find_antigravity_binary",
+        lambda *a: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+    )
+    monkeypatch.setattr(
+        "halyard.agents.antigravity.find_session",
+        lambda name: SessionRef(session_id="conv-1", name=name, cwd=None),
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "hooks.json").write_text(
+        json.dumps({"halyard": {"Stop": [{"command": str(doctor.BRIDGE_DIR / "relay.py")}]}})
+    )
+    seat = Seat("gdrv", "antigravity", "a-conversation", "-1001", Role.DRIVER)
+
+    # 1. No sidecar.json and sidecar disconnected in /health.
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": False}}
+    )
+    assert problems == 0
+    assert any("sidecar is not connected" in line for line in lines)
+    assert any("no sidecar at" in line for line in lines)
+    assert any("halyard wire" in line for line in lines)
+
+    # 2. sidecar.json installed, but not yet enabled in config.json.
+    sidecar.install(doctor.BRIDGE_DIR)
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": False}}
+    )
+    assert problems == 0
+    assert any("is not enabled in" in line for line in lines)
+    assert any('"enabled": true' in line for line in lines)
+    assert not sidecar.user_config_path().exists()
+
+    # 3. User enables sidecar in config.json and sidecar connects to Halyard.
+    cfg = sidecar.user_config_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps({"sidecars": {"halyard": {"enabled": True}}}), encoding="utf-8")
+    lines, problems = doctor._check_seat(
+        seat, tmp_path, health={"outbox_connected": {"antigravity": True}}
+    )
+    assert problems == 0
+    assert any("Halyard sidecar is connected" in line for line in lines)
+    assert any("sidecar installed and enabled" in line for line in lines)
+
+
+def test_upkeep_gemini_model_is_a_failure_in_doctor() -> None:
+    from halyard.upkeep import Job
+
+    lines = doctor._refused(
+        one_shot_settings(),
+        [],
+        upkeep_jobs=[Job(name="runs-advice", model="gemini-3-pro")],
+    )
+
+    assert len(lines) == 1
+    assert lines[0].startswith(doctor.FAIL)
+    assert "upkeep runs-advice: gemini-3-pro runs on Antigravity" in lines[0]
+
+
+def test_a_hook_added_since_a_project_was_wired_is_said(tmp_path: Path) -> None:
+    from halyard.core.events import Role
+    from halyard.core.seats import Seat
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".claude").mkdir()
+    hooks = {
+        event: [{"hooks": [{"type": "command", "command": str(doctor.BRIDGE_DIR / script)}]}]
+        for event, script in (("PreToolUse", "hook.sh"), ("Stop", "relay.py"))
+    }
+    (tmp_path / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": hooks}))
+    seat = Seat("drv", "claude-code", "a-session", None, Role.DRIVER)
+
+    lines, problems = doctor._check_gated_project("drv", None, seat, str(tmp_path))
+
+    assert problems == 0
+    assert any("no PermissionDenied hook — `halyard wire` adds it" in line for line in lines)

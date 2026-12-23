@@ -54,6 +54,7 @@ halyard-fleet/
 ├── Makefile                      # wire, restart, doctor, runs-advice… as make targets
 ├── docs/
 │   ├── setup.md                  # installing it, the runtimes, wiring a project
+│   ├── antigravity.md            # Antigravity / Gemini: manual-only limits and sidecar setup
 │   ├── before-you-wire-it.md     # what changes, and what surprised us
 │   ├── when-it-does-not-work.md  # every way setup has gone wrong, and the fix
 │   ├── commands.md               # every command, on the phone and on the machine
@@ -67,12 +68,12 @@ halyard-fleet/
 │   ├── *-notes.md, codex-*.md    # what the runtimes' hooks and sessions do, measured
 │   ├── design/                   # an adapter designed before it was built
 │   └── postmortem/               # what went wrong, and what changed because of it
-├── samples/                      # ten small projects, from one agent to a team
+├── samples/                      # eleven small projects, from one agent to a team
 ├── src/halyard/
 │   ├── core/          # the path a request takes: events, seats, approvals, policy,
 │   │                  # grants, audit, redaction — and the usage it leaves behind
 │   ├── agents/        # the runtime protocol; Claude Code, Codex, opencode, ZCode,
-│   │                  # and Antigravity, built and not shipped
+│   │                  # and Antigravity (replies via Stop, hand-run messages via sidecar)
 │   ├── channels/      # the channel protocol, a stub for tests, and Telegram
 │   ├── api/           # the FastAPI app the bridges call
 │   ├── commands/      # a project's own commands: /command, and a transition's
@@ -94,9 +95,11 @@ halyard-fleet/
 │   ├── hook_bridge.py     # the approval bridge
 │   ├── permission_hook.sh # Codex's PermissionRequest, which answers in its own shape
 │   ├── relay.py           # the Stop-hook relay, which fails open on purpose
+│   ├── denied.py          # asks about a call Claude Code's auto mode refused
+│   ├── stop_asked.py      # ends an Antigravity turn /stop was pressed for, at its next step
+│   ├── sidecar.py         # official Antigravity sidecar bridge for local outbox delivery
 │   ├── compaction.py      # hands a session its record back after a compaction
 │   ├── opencode.ts        # the gate, as an opencode plugin
-│   ├── inject.py          # Antigravity: what was said while it was not listening
 │   ├── observe.sh         # an optional payload observer, not the gate
 │   └── _settings.py       # config lookup with no dependency on the package
 ├── scripts/           # applying a hook change across projects, and rolling it back

@@ -24,7 +24,13 @@ It runs on your own machine: no open ports, nothing to log into. Every failure d
 and the little that goes through without a card is what you turned on, written to the
 audit log with what allowed it.
 
-**Runtimes:** Claude Code, Codex, opencode, ZCode &nbsp;·&nbsp; **Channel:** Telegram &nbsp;·&nbsp; **Tested on:** macOS
+**Runtimes:** Claude Code, Codex, opencode, ZCode, [Antigravity (Gemini)](docs/antigravity.md) &nbsp;·&nbsp; **Channel:** Telegram &nbsp;·&nbsp; **Tested on:** macOS
+
+Antigravity takes your messages, replies in the chat and hands work over with
+`/forward`, `/to` and `/transition` like the others; `/stop`, `/model` and `/effort`
+work there too. Its approvals stay in its app. Halyard sends it only what you send by
+hand, never a workflow step, an inspection or a commit message: Google suspends accounts
+for automated use.
 
 <p align="center">
   <img src="assets/demo.gif" width="70%" alt="Approving a command from Telegram" />
@@ -121,9 +127,9 @@ ends on a line like `DECISION: forward` — or `back`, `wait`, and `done` at the
    ```
 
 > **A wired project depends on this process.** With Halyard down, the agent's commands
-> in that project are *denied* — opencode's wait on its own screen instead.
-> `halyard unwire <path>` hands it back. Read
-> [Before you wire it in](docs/before-you-wire-it.md) before you walk away from the
+> in that project are *denied* — opencode's wait on its own screen instead, and
+> Antigravity keeps its own approvals in the app. `halyard unwire <path>` hands it back.
+> Read [Before you wire it in](docs/before-you-wire-it.md) before you walk away from the
 > machine.
 
 `uv run halyard doctor` says what is wired and what is broken; `uv run halyard verify`
@@ -143,12 +149,14 @@ Tiny projects to run under Halyard as they are, one idea at a time — [all of t
 8. [Three agents](samples/08-three-agents/) — Claude and GPT on one workflow with phases
 9. [Fewer cards](samples/09-fewer-cards/) — what to trust, proposed from the cards you answered
 10. [Measuring inspections](samples/10-measuring-inspections/) — the same input on another model, and its cost
+11. [Antigravity](samples/11-antigravity/) — a navigator and a driver on Gemini, handed over with `/transition`, inspected by Claude and GPT
 
 ## Find your way
 
 | You want to | Read |
 |---|---|
 | Set it up by hand, or see which runtime needs what | [Setup](docs/setup.md) |
+| Use Antigravity (Gemini): what works, its setup, an example | [Antigravity](docs/antigravity.md) |
 | Know what changes before you leave the machine | [Before you wire it in](docs/before-you-wire-it.md) |
 | Fix something that is not working | [When it does not work](docs/when-it-does-not-work.md) |
 | Look up a command, on the phone or the machine | [Commands](docs/commands.md) |

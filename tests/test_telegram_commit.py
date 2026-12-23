@@ -327,6 +327,24 @@ async def test_a_gpt_default_model_writes_the_message_on_codex(wired) -> None:
     assert runner.asked == []
 
 
+async def test_a_gemini_commit_model_writes_no_message_on_antigravity(wired) -> None:
+    """Google suspends accounts over automated use of Antigravity: a runner
+    there that could take the turn is not given it, and nothing else is
+    either — the commit keeps the reference computed from the branch."""
+    from halyard.core.config_file import ModelChoice
+
+    channel, _, runner, repo = wired
+    antigravity = FakeRunner()
+    channel._runners["antigravity"] = antigravity
+    channel._commit_model = ModelChoice("gemini-3-flash", "low")
+    wrote(repo, "loader.py", "x = 1\n")
+
+    await deliver(channel, typed("/commit"))
+
+    assert antigravity.asked == []
+    assert runner.asked == []
+
+
 async def test_commit_override_selects_its_runtime_without_changing_other_choices(wired):
     from halyard.core.config_file import ModelChoice
 
@@ -3435,6 +3453,144 @@ async def test_a_command_stopped_after_its_run_changed_does_not_bring_the_run_ba
     assert await run_of(channel) is None
 
 
+@pytest.mark.parametrize("quiet_status", [True, False])
+async def test_words_given_while_the_work_goes_on_arrive_as_status_does(
+    wired, monkeypatch, quiet_status
+) -> None:
+    channel, api, *_ = wired
+    channel._quiet_status = quiet_status
+    silent: list[bool] = []
+
+    async def send_message(chat_id, text, *, silent=False, heard=silent, **_) -> dict:
+        heard.append(silent)
+        return {"message_id": 1}
+
+    monkeypatch.setattr(api, "send_message", send_message)
+    session, name = "id-nav", "alpha-engine-navigator"
+    for quiet in (True, False):
+        await channel.send_message(
+            session, "Hello.", agent_id="claude-code", session_name=name, quiet=quiet
+        )
+
+    assert silent == [quiet_status, False]
+
+
+async def test_a_run_that_is_going_is_work_a_restart_would_cut_short(tmp_path: Path, wired) -> None:
+    """On its way, then waiting for its reply — and not once it is stopped,
+    which is kept and waits for a person either way."""
+    channel, _, runner, repo = wired
+    flow_in(channel, repo, tmp_path, runner, **TWO_STEPS)
+    assert await channel.working() == []
+    free = asyncio.Event()
+
+    async def behind(session_id: str, began) -> bool:
+        await free.wait()
+        await began(session_id)
+        return True
+
+    runner.turn = behind
+    await channel._run_workflow("level3", CHAT, None, f"tg:{APPROVER}", start=0)
+    for _ in range(200):
+        if runner.sent:
+            break
+        await asyncio.sleep(0.01)
+    on_its_way = await channel.working()
+    free.set()
+    await settled(channel)
+    waiting = await channel.working()
+    await answered(channel, "xrev", "DECISION: wait")
+
+    assert "workflow level3 in alpha-engine, review: on its way to xrev" in on_its_way
+    assert "a message to xrev" in on_its_way
+    assert waiting == ["workflow level3 in alpha-engine, review: waiting for xrev"]
+    assert (await run_of(channel)).stopped
+    assert await channel.working() == []
+
+
+async def test_a_turn_and_a_command_still_going_are_work_too(tmp_path: Path, wired) -> None:
+    from halyard.commands import Command
+
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner)
+    channel._sent_to["xrev"] = "id-rev"
+    runner.busy = lambda session_id: session_id == "id-rev"
+
+    await channel._start_commands(
+        channel._repositories["alpha-engine"],
+        "wait",
+        (Command(name="wait", line="sleep 0.3"),),
+        CHAT,
+        None,
+    )
+    during = await channel.working()
+    await settled(channel)
+    runner.busy = lambda session_id: False
+
+    assert during == ["command wait in alpha-engine", "a turn in xrev"]
+    assert await channel.working() == []
+
+
+async def test_a_transition_s_inspection_is_work_and_stopping_ends_it(
+    tmp_path: Path, wired
+) -> None:
+    """The one a restart left behind: it went on as a session nobody knew, its
+    cards and its answer in the default chat, and its transition never sent."""
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner, close={"inspections": ("proof",), "to": "xrev"})
+    slow = Slow(channel, runner, 30)
+    channel._detach(channel._run_transition("close", CHAT, None, f"tg:{APPROVER}"), "/transition")
+    for _ in range(400):
+        if channel._inspecting:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+    during = await channel.working()
+    await asyncio.wait_for(channel.stop(), timeout=5)
+
+    assert during == ["/transition", "inspection proof · transition close"]
+    assert slow.cancelled
+    assert runner.sent == [], "what it was for is not sent without it"
+
+
+async def test_stopping_ends_a_command_and_leaves_an_agent_s_turn(tmp_path: Path, wired) -> None:
+    import os
+
+    from halyard.commands import Command
+
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner)
+    free = asyncio.Event()
+
+    async def behind(session_id: str, began) -> bool:
+        await free.wait()
+        return True
+
+    runner.turn = behind
+    await channel._forward_to_session("Go on.", f"tg:{APPROVER}", CHAT)
+    pid_file = tmp_path / "pid"
+    await channel._start_commands(
+        channel._repositories["alpha-engine"],
+        "wait",
+        (Command(name="wait", line=f"echo $$ > {pid_file}; sleep 30"),),
+        CHAT,
+        None,
+    )
+    for _ in range(400):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    [delivering] = channel._delivering
+
+    await asyncio.wait_for(channel.stop(), timeout=8)
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert not delivering.done(), "the agent's own turn is not Halyard's to end"
+    free.set()
+    await delivering
+
+
 async def test_a_step_stopped_right_after_a_restart_is_not_brought_back(
     tmp_path: Path, wired
 ) -> None:
@@ -6254,3 +6410,85 @@ async def test_what_only_says_how_a_transition_is_getting_on_rings_only_when_ask
         assert silent == [*started, *progress]
     else:
         assert silent == []
+
+
+# --- an inspection's own time, without its waits on cards ---------------------
+
+
+class Slow:
+    """A runtime that takes `seconds` to answer, after opening `cards` cards
+    under the turn's id — and leaves them open while it works."""
+
+    def __init__(self, channel, runner, seconds: float, *, cards: int = 0) -> None:
+        self.channel = channel
+        self.seconds = seconds
+        self.cards = cards
+        self.cancelled = False
+        self.timeout: float | None = None
+        runner.ask = self.ask
+
+    async def ask(self, text: str, **kwargs) -> str | None:
+        from halyard.core.events import RiskLevel
+
+        self.timeout = kwargs.get("timeout")
+
+        for number in range(self.cards):
+            request = await self.channel._store.create(
+                session_id=kwargs["session_id"],
+                agent_id="claude-code",
+                project="alpha-engine",
+                tool="Bash",
+                command_summary=f"cat {number}",
+                command_full=f"cat {number}",
+                risk=RiskLevel.HIGH,
+            )
+            await self.channel.send_approval_request(request)
+        try:
+            await asyncio.sleep(self.seconds)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return "proof · no finding"
+
+
+async def test_an_inspection_out_of_its_own_time_is_stopped_and_unmeasured(
+    tmp_path: Path, wired, monkeypatch
+) -> None:
+    from halyard.channels.telegram import adapter
+
+    monkeypatch.setattr(adapter, "INSPECTION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapter, "INSPECTION_TICK_SECONDS", 0.02)
+    channel, api, runner, repo = wired
+    inspections_in(channel, repo, tmp_path, proof="# proof")
+    slow = Slow(channel, runner, 5)
+
+    await channel._handle_callback(pressed_inspection("proof"))
+    await settled(channel)
+
+    assert slow.cancelled, "its turn is ended, not left running"
+    assert any("unmeasured — the model did not answer" in sent["text"] for sent in api.sent)
+
+
+async def test_time_spent_waiting_on_its_card_is_not_the_inspection_s(
+    tmp_path: Path, wired, monkeypatch
+) -> None:
+    """Measured: three inspections each spent about two minutes of their ten
+    on cards, and one ran out of time while still reading. Here it takes twice
+    its time with a card open throughout, and still answers."""
+    from halyard.channels.telegram import adapter
+
+    monkeypatch.setattr(adapter, "INSPECTION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapter, "INSPECTION_TICK_SECONDS", 0.02)
+    channel, api, runner, repo = wired
+    inspections_in(channel, repo, tmp_path, proof="# proof")
+    slow = Slow(channel, runner, 0.4, cards=1)
+
+    await channel._handle_callback(pressed_inspection("proof"))
+    await settled(channel)
+
+    assert not slow.cancelled
+    # The runtime's own bound would otherwise end the turn at the same ten
+    # minutes, cards and all.
+    assert slow.timeout is not None and slow.timeout >= adapter.INSPECTION_CEILING_SECONDS
+    assert not any("unmeasured" in sent["text"] for sent in api.sent)
+    assert any(sent["text"].startswith("<b>proof</b> · ") for sent in api.sent)

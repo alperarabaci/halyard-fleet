@@ -153,6 +153,8 @@ def test_doctor_hands_each_runtime_its_own_check_context(monkeypatch) -> None:
         ("sonnet", "claude-code"),
         ("opus", "claude-code"),
         ("zai-coding-plan/glm-5.3", "claude-code"),
+        ("gemini-3-pro", "antigravity"),
+        ("Gemini-3-Flash", "antigravity"),
         ("", "claude-code"),
         (None, "claude-code"),
     ],
@@ -161,3 +163,25 @@ def test_a_one_shot_turn_runs_where_its_model_belongs(model, runtime) -> None:
     """The model says where Halyard's own turns run — a GPT name is Codex's —
     and one no runtime claims stays on the default, as every model did."""
     assert registry.for_model(model) == runtime
+
+
+def test_only_antigravity_takes_no_work_from_halyard_by_itself() -> None:
+    """Google suspends accounts over automated use of it. Every other runtime
+    may be given a one-shot turn or a workflow step."""
+    refusing = {name for name in registry.names() if registry.refuses_unattended(name)}
+
+    assert refusing == {"antigravity"}
+    assert "Google" in registry.refuses_unattended("antigravity")
+
+
+@pytest.mark.parametrize("model", ["gemini-3-pro", "gemini-3-flash"])
+def test_a_one_shot_turn_on_a_gemini_model_is_refused_with_why(model) -> None:
+    said = registry.unattended_refusal(model)
+
+    assert said.startswith(f"{model} runs on Antigravity, where Halyard runs no turn")
+    assert "automated use" in said
+
+
+@pytest.mark.parametrize("model", ["sonnet", "gpt-5.6-terra", "", None])
+def test_a_one_shot_turn_elsewhere_is_not_refused(model) -> None:
+    assert registry.unattended_refusal(model) == ""

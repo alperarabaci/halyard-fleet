@@ -19,3 +19,4 @@ the repository a folder is in — and each one says how.
 | 08 | [Three agents](08-three-agents/) | A navigator and a driver on Claude, a reviewer on GPT, and two bounded contexts kept apart by a guard, a contract and inspections, in a workflow with phases |
 | 09 | [Fewer cards](09-fewer-cards/) | What the project trusts, proposed from the cards it still asks: `halyard upkeep runs-advice`, `halyard rules add` and `writes:` |
 | 10 | [Measuring inspections](10-measuring-inspections/) | Every inspection run kept: the same input on another model, side by side with its tokens, and a prompt's revisions compared; `/doctor`, `/open` and `halyard export` around it |
+| 11 | [Antigravity (manual use)](11-antigravity/) | Antigravity Desktop navigator and driver coordinated by hand with `/transition` via the official sidecar, while inspections run on Claude and Codex (GPT) |

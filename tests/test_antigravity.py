@@ -12,7 +12,9 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -86,208 +88,475 @@ def test_the_directory_is_left_unset(tmp_path: Path) -> None:
     assert find_session("seat", root=root).cwd is None
 
 
-# --- what can be chosen ------------------------------------------------------
+# --- official sidecar outbox delivery ----------------------------------------
 
 
-def test_three_model_tiers_and_no_effort() -> None:
-    """Antigravity takes `--model=<flash_lite|flash|pro>` and has no effort
-    setting. The empty set is reported rather than omitted, so `/options` says
-    so instead of leaving somebody wondering why `/effort` does nothing."""
-    options = AntigravityRunner().options()
+async def test_disconnected_sidecar_fails_fast_without_running_subprocesses(monkeypatch) -> None:
+    """When Antigravity is closed or the sidecar is not enabled, `send()` fails
+    immediately with a clear reason and spawns no external process."""
+    ran = []
 
-    assert options["model"][0] == ("flash_lite", "flash", "pro")
-    assert options["effort"][0] == ()
+    async def no_process(*arguments, **_):
+        ran.append(arguments)
+        raise AssertionError("nothing should be run")
 
-
-def test_setting_an_effort_is_accepted_and_ignored() -> None:
-    """Raising would break a channel that offers one command per runtime."""
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_process)
     runner = AntigravityRunner()
 
-    runner.set_effort("abc", "high")
-
-    assert runner.preferences("abc")[1] is None
-
-
-# --- delivery ----------------------------------------------------------------
-
-
-class FakeProcess:
-    returncode = 0
-
-    def __init__(self, stdout: bytes = b"{}") -> None:
-        self._stdout = stdout
-
-    async def communicate(self) -> tuple[bytes, bytes]:
-        return self._stdout, b""
+    assert runner.outbox_connected() is False
+    assert await runner.send("abc", "build it") is False
+    assert ran == []
+    error = runner.last_error("abc") or ""
+    assert "sidecar" in error.lower()
+    assert "Antigravity" in error
+    assert runner.busy("abc") is False
 
 
-def spying(monkeypatch, stdout: bytes = b"{}") -> list[dict]:
-    calls: list[dict] = []
+async def test_cli_conversation_is_refused_even_when_sidecar_is_connected() -> None:
+    """`agy` CLI keeps its own store; nothing should enter the outbox for it."""
+    now = [100.0]
+    runner = AntigravityRunner(clock=lambda: now[0], is_cli_session=lambda sid: sid == "cli-1")
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+    assert runner.outbox_connected() is True
 
-    async def fake_exec(*arguments, **kwargs):
-        calls.append({"argv": list(arguments), "env": kwargs.get("env") or {}})
-        return FakeProcess(stdout)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    return calls
+    assert await runner.send("cli-1", "hello") is False
+    assert "agy CLI" in (runner.last_error("cli-1") or "")
+    assert await runner.take_outbox(wait_seconds=0.0) is None
 
 
-def runner_with_endpoint(monkeypatch, endpoints=(("127.0.0.1:60762", "tok"),)):
-    made = AntigravityRunner()
-    # A real executable, because the runner resolves its path when it needs
-    # it and a configured path that is not there is correctly no path at all.
-    # The macOS bundle path this used to name does not exist on CI.
-    made._configured = "/bin/sh"
+async def test_outbox_long_poll_delivers_large_multiline_markdown_report() -> None:
+    """A 35+ KB multi-line Markdown `close` report travels intact through the
+    outbox long-poll and completes when the sidecar reports `ok=True`."""
+    runner = AntigravityRunner(delivery_timeout=5.0)
+    report = (
+        "---\n"
+        "# Close transition report\n\n"
+        "- item starting with dash\n"
+        "--looks-like-flag\n\n"
+        + ("```diff\n- old line\n+ new line with unicode çğışöü\n```\n" * 800)
+    )
+    assert len(report.encode("utf-8")) > 35_000
+
+    # Sidecar begins long-polling before the message is queued.
+    poll_task = asyncio.create_task(runner.take_outbox(wait_seconds=2.0))
+    await asyncio.sleep(0.02)
+    assert runner.outbox_connected() is True
+
+    send_task = asyncio.create_task(runner.send("conv-42", report))
+    item = await poll_task
+    assert item is not None
+    assert item.session_id == "conv-42"
+    assert item.text == report
+    assert runner.busy("conv-42") is True
+
+    assert runner.finish_outbox(item.delivery_id, ok=True) is True
+    assert await send_task is True
+    assert runner.busy("conv-42") is False
+    assert runner.last_error("conv-42") is None
+
+
+async def test_outbox_failure_is_not_retried_and_preserves_error() -> None:
+    """Single attempt only: a failed delivery resolves `send()` as False,
+    records the exact error, and leaves nothing re-queued in the outbox."""
+    runner = AntigravityRunner(delivery_timeout=5.0)
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+
+    send_task = asyncio.create_task(runner.send("conv-99", "ship it"))
+    await asyncio.sleep(0.02)
+    item = await runner.take_outbox(wait_seconds=0.5)
+    assert item is not None
+
+    assert runner.finish_outbox(item.delivery_id, ok=False, error="conversation not found") is True
+    assert await send_task is False
+    assert runner.last_error("conv-99") == "conversation not found"
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+
+
+async def test_sidecar_heartbeat_expires_after_ttl() -> None:
+    now = [10.0]
+    runner = AntigravityRunner(sidecar_ttl=30.0, clock=lambda: now[0])
+
+    assert await runner.take_outbox(wait_seconds=0.0) is None
+    assert runner.outbox_connected() is True
+
+    now[0] = 39.0
+    assert runner.outbox_connected() is True
+
+    now[0] = 41.0
+    assert runner.outbox_connected() is False
+    assert await runner.send("conv-1", "hello") is False
+    assert "sidecar" in (runner.last_error("conv-1") or "").lower()
+
+
+def test_the_runtime_spec_keeps_unattended_off_and_gate_off() -> None:
+    from halyard.agents import registry
+
+    spec = registry.get("antigravity")
+
+    assert spec is not None
+    assert spec.refuses_unattended
+    assert spec.hooks.gate is False
+    assert [(event, script) for event, _, script, _ in spec.hooks.extra] == [
+        ("PreInvocation", "stop_asked.py")
+    ]
+    assert spec.install_helper is not None
+    assert spec.uninstall_helper is not None
+    assert spec.check_wired is not None
+
+
+def test_sidecar_script_passes_large_dash_prefixed_markdown_once_without_shell(
+    tmp_path: Path,
+) -> None:
+    """`bridge/sidecar.py` calls `agentapi send-message --as-user -- <id> <text>`
+    exactly once, preserving leading dashes and 40+ KB Markdown verbatim."""
+    sys.path.insert(0, str(BRIDGE))
+    try:
+        import sidecar as sidecar_bridge
+    finally:
+        sys.path.remove(str(BRIDGE))
+
+    captured = tmp_path / "argv.json"
+    calls_file = tmp_path / "calls.txt"
+    fake_agentapi = tmp_path / "fake-agentapi"
+    fake_agentapi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(calls_file)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+        f"with open({str(captured)!r}, 'w', encoding='utf-8') as f: json.dump(sys.argv[1:], f)\n"
+        "print(json.dumps({'response': {'ok': True}}))\n",
+        encoding="utf-8",
+    )
+    fake_agentapi.chmod(0o755)
+
+    body = "---\n--flag-like-heading\n- bullet\n" + ("Line with `code` and $VAR\n" * 1600)
+    assert len(body.encode("utf-8")) > 35_000
+
+    ok, error = sidecar_bridge.deliver_message("conv-123", body, binary=str(fake_agentapi))
+
+    assert (ok, error) == (True, None)
+    assert calls_file.read_text(encoding="utf-8").splitlines() == ["1"]
+    argv = json.loads(captured.read_text(encoding="utf-8"))
+    assert argv == ["send-message", "--as-user", "--", "conv-123", body]
+
+    # A model chosen on the phone goes as one argument, before the `--`.
+    chosen = "gemini-4-neon-low"
+    sidecar_bridge.deliver_message("conv-123", "hi", model=chosen, binary=str(fake_agentapi))
+    argv = json.loads(captured.read_text(encoding="utf-8"))
+    assert argv == ["send-message", "--as-user", f"--model={chosen}", "--", "conv-123", "hi"]
+
+
+def test_the_model_the_control_plane_hands_over_reaches_agentapi(monkeypatch) -> None:
+    """Both ends of the outbox, on one answer: a field renamed at one of them
+    would lose the choice without a word."""
+    from halyard.api.app import OutboxTakeResponse
+
+    monkeypatch.syspath_prepend(str(BRIDGE))
+    import sidecar as sidecar_bridge
+
+    delivered = []
+    waiting = OutboxTakeResponse(delivery_id="d", session_id="c", text="hi", model="flash")
+    answers = iter([waiting.model_dump(), {}])
+    monkeypatch.setattr(sidecar_bridge, "_post_json", lambda *_, **__: next(answers))
     monkeypatch.setattr(
-        "halyard.agents.antigravity.runner.language_server_endpoints", lambda: list(endpoints)
-    )
-    return made
-
-
-async def test_what_goes_out_is_a_wake_and_not_the_message(monkeypatch) -> None:
-    """`agentapi send-message` can only file a SYSTEM_MESSAGE.
-
-    Measured: `--title`, its one flag, leaves `sender=system` untouched, so
-    anything sent this way arrives under a "Message from System" header with
-    Antigravity's own sentence saying the user did not send it. The person's
-    words go by `injectSteps` instead; this call only starts a turn.
-    """
-    calls = spying(monkeypatch)
-
-    assert await runner_with_endpoint(monkeypatch).send("abc", "carry on") is True
-
-    argv = calls[0]["argv"]
-    assert argv[1:3] == ["agentapi", "send-message"]
-    assert argv[-2] == "abc"
-    assert "carry on" not in argv[-1], "the message must not go out as a system message"
-
-
-async def test_a_message_is_said_to_start_as_its_wake_goes(monkeypatch) -> None:
-    calls = spying(monkeypatch)
-    told: list[tuple[str, int]] = []
-
-    sent = await runner_with_endpoint(monkeypatch).send(
-        "abc", "carry on", started=lambda s: told.append((s, len(calls)))
+        sidecar_bridge,
+        "deliver_message",
+        lambda session_id, text, *, model, **_: (
+            delivered.append((session_id, text, model)) or (True, None)
+        ),
     )
 
-    assert sent is True
-    assert told == [("abc", 0)]
+    assert sidecar_bridge.poll_once("http://127.0.0.1:9") is True
+    assert delivered == [("c", "hi", "flash")]
 
 
-async def test_a_message_called_back_as_it_goes_wakes_nothing_and_is_not_kept(
-    monkeypatch,
-) -> None:
-    """Left waiting to be collected, it would go into whatever turn came next."""
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
+def test_sidecar_script_reports_json_error_and_never_retries(tmp_path: Path) -> None:
+    """Even if `agentapi` exits 0 with a JSON `error` field (or exits non-zero),
+    the sidecar fails after a single attempt and returns the error string."""
+    sys.path.insert(0, str(BRIDGE))
+    try:
+        import sidecar as sidecar_bridge
+    finally:
+        sys.path.remove(str(BRIDGE))
 
-    async def called_back(_session_id: str) -> bool:
-        return False
+    calls_file = tmp_path / "calls.txt"
+    fake_agentapi = tmp_path / "fake-agentapi-err"
+    fake_agentapi.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        f"with open({str(calls_file)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+        "print(json.dumps({'response': {}, 'error': 'conversation is closed'}))\n",
+        encoding="utf-8",
+    )
+    fake_agentapi.chmod(0o755)
 
-    assert await runner.send("abc", "carry on", started=called_back) is False
-    assert calls == []
-    assert runner.take_pending("abc") == []
+    ok, error = sidecar_bridge.deliver_message("conv-123", "hi", binary=str(fake_agentapi))
 
-
-async def test_the_address_and_token_are_passed_as_environment(monkeypatch) -> None:
-    """Neither is published to a file; both come off the running process."""
-    calls = spying(monkeypatch)
-
-    await runner_with_endpoint(monkeypatch).send("abc", "carry on")
-
-    assert calls[0]["env"]["ANTIGRAVITY_LS_ADDRESS"] == "127.0.0.1:60762"
-    assert calls[0]["env"]["ANTIGRAVITY_CSRF_TOKEN"] == "tok"
-
-
-async def test_nothing_is_sent_when_the_application_is_not_running(monkeypatch) -> None:
-    """Unlike the other two runtimes there is no CLI to fall back on, so this
-    is a knowable failure rather than a surprise."""
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch, endpoints=())
-
-    assert await runner.send("abc", "carry on") is False
-    assert calls == []
+    assert ok is False
+    assert error == "conversation is closed"
+    assert calls_file.read_text(encoding="utf-8").splitlines() == ["1"]
 
 
-async def test_an_error_inside_a_zero_exit_is_still_a_failure(monkeypatch) -> None:
-    """agentapi answers with an error in the body often enough that the exit
-    code alone is not the answer."""
-    spying(monkeypatch, stdout=b'{"error": "rpc error: Unauthenticated"}')
+def test_sidecar_and_antigravity_adapter_never_read_tokens_or_process_tables() -> None:
+    """Policy tripwire: no token variables, no `ps`/`lsof`, no `shell=True`, no
+    listening TCP sockets in the sidecar or Antigravity runner."""
+    repo = Path(__file__).resolve().parent.parent
+    files = [
+        repo / "bridge" / "sidecar.py",
+        repo / "bridge" / "stop_asked.py",
+        repo / "src" / "halyard" / "agents" / "antigravity" / "runner.py",
+        repo / "src" / "halyard" / "agents" / "antigravity" / "sidecar.py",
+    ]
+    forbidden = (
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "--csrf_token",
+        "shell=True",
+        "HTTPServer",
+        "socket.bind",
+        '"lsof"',
+        '"ps"',
+    )
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        for banned in forbidden:
+            assert banned not in source, f"{path.name} must not reference {banned!r}"
 
-    assert await runner_with_endpoint(monkeypatch).send("abc", "carry on") is False
+
+# --- the model and its level -------------------------------------------------
 
 
-async def test_each_candidate_port_is_tried(monkeypatch) -> None:
-    """It listens on several and only one speaks gRPC. Which one is not
-    predictable, so they are tried rather than guessed."""
-    attempts: list[str] = []
-
-    async def fake_exec(*arguments, **kwargs):
-        address = (kwargs.get("env") or {})["ANTIGRAVITY_LS_ADDRESS"]
-        attempts.append(address)
-        return FakeProcess(b"{}" if address == "127.0.0.1:60762" else b'{"error": "preface"}')
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    runner = runner_with_endpoint(
-        monkeypatch, endpoints=(("127.0.0.1:60761", "t"), ("127.0.0.1:60762", "t"))
+def on(model: str | None, *used: str) -> AntigravityRunner:
+    return AntigravityRunner(
+        current_model=lambda _: model, is_cli_session=lambda _: False, used_models=lambda: used
     )
 
-    assert await runner.send("abc", "carry on") is True
-    assert attempts == ["127.0.0.1:60761", "127.0.0.1:60762"]
-    # And the one that worked is tried first next time.
-    assert runner._endpoint == ("127.0.0.1:60762", "t")
+
+@pytest.fixture(autouse=True)
+def no_models_configured(monkeypatch) -> None:
+    from halyard.core import config_file
+
+    monkeypatch.setattr(config_file, "runtime_settings", dict)
 
 
-# --- the two stores ----------------------------------------------------------
+async def sent_with(runner: AntigravityRunner, session_id: str = "conv-1") -> str | None:
+    """The model the next message from the phone would go with."""
+    sending = asyncio.create_task(_connected(runner).send(session_id, "hi"))
+    item = await runner.take_outbox(wait_seconds=1.0)
+    assert item is not None
+    runner.finish_outbox(item.delivery_id, ok=True)
+    assert await sending is True
+    return item.model
 
 
-def two_stores(monkeypatch, tmp_path: Path, app: str, cli: str) -> None:
-    """A machine with both Antigravities on it, each owning one conversation.
-
-    They share nothing — not a directory, not a database, not a listing. This
-    is why a conversation started in `agy` never appears in the application.
-    """
-    antigravity_home(tmp_path / "app", {app: "in-the-app"})
-    antigravity_home(tmp_path / "cli", {cli: "in-the-cli"})
-    monkeypatch.setattr("halyard.agents.antigravity.sessions.APP_HOME", tmp_path / "app")
-    monkeypatch.setattr("halyard.agents.antigravity.sessions.CLI_HOME", tmp_path / "cli")
+def _connected(runner: AntigravityRunner) -> AntigravityRunner:
+    runner._last_seen = runner._clock()
+    return runner
 
 
-async def test_a_conversation_the_cli_owns_is_refused(monkeypatch, tmp_path: Path) -> None:
-    """Refused rather than attempted, because the attempt would look like it worked.
+@pytest.mark.parametrize(
+    ("model", "levels"),
+    [
+        ("gemini-4-neon-high", ("low", "medium", "high", "xhigh")),
+        # Not documented with one, so not offered: a name Antigravity does not
+        # have may run on its flash tier without a word.
+        ("gemini-4-carbon-medium", ("low", "medium", "high")),
+        ("gemini-4-hydrogen-tiered-high", ("low", "medium", "high")),
+        ("claude-opus-5-5-medium", ("low", "medium", "high")),
+        ("gemini-pro-orchestrator", None),
+        ("flash_lite", None),
+        (None, None),
+    ],
+)
+def test_the_levels_offered_are_those_of_the_model_in_use(model, levels) -> None:
+    offered = on(model).options("conv-1")
 
-    `agy --help` calls `--conversation <id>` "Resume a previous conversation by
-    ID". Measured three times, it is not: it starts a *new* conversation seeded
-    with a summary of the one named. The database is the proof — the referenced
-    conversation kept its 13 steps and never saw the text, the new one recorded
-    4, and `parent_references` was empty in both.
-
-    So sending would exit 0 while the text was answered in a conversation
-    nobody is watching, and the seat somebody is watching would sit there
-    looking idle. A visible failure is the better of the two.
-    """
-    two_stores(monkeypatch, tmp_path, app="app-conversation", cli="cli-conversation")
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    assert await runner.send("cli-conversation", "carry on") is False
-    assert calls == [], "nothing may be run for a conversation that cannot be resumed"
+    assert offered["model"] == (("flash_lite", "flash", "pro"), False)
+    assert offered.get("effort") == ((levels, True) if levels else None)
 
 
-async def test_a_conversation_the_application_owns_is_still_delivered(
-    monkeypatch, tmp_path: Path
-) -> None:
-    """The refusal above is about one store, not about Antigravity.
+def test_the_models_a_configuration_names_are_offered_instead(monkeypatch) -> None:
+    from halyard.core import config_file
 
-    Asserted beside it because a guard that turns out to reject everything
-    passes its own test perfectly well.
-    """
-    two_stores(monkeypatch, tmp_path, app="app-conversation", cli="cli-conversation")
-    calls = spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
+    named = ("gemini-4-neon-high", "gemini-4-carbon-medium")
+    monkeypatch.setattr(
+        config_file,
+        "runtime_settings",
+        lambda: {"antigravity": config_file.RuntimeSettings(name="antigravity", models=named)},
+    )
 
-    assert await runner.send("app-conversation", "carry on") is True
-    assert calls[0]["argv"][1:3] == ["agentapi", "send-message"]
+    assert on(None, "gemini-4-hydrogen-high").options()["model"] == (named, False)
+
+
+def test_the_models_offered_are_the_ones_used_here_each_once() -> None:
+    """No list to keep: a model released this morning is offered once it has
+    answered in the app, at the level it was last used at."""
+    runner = on(
+        "gemini-5-new-high",
+        "gemini-5-new-high",
+        "gemini-4-neon-xhigh",
+        "gemini-5-new-max",
+        "gemini-4-neon-medium",
+        "gemini-pro-orchestrator",
+    )
+
+    options = runner.options("conv-1")
+
+    assert options["model"] == (
+        ("gemini-5-new-high", "gemini-4-neon-xhigh", "gemini-pro-orchestrator"),
+        False,
+    )
+    # And a level no list knows of, because it has answered: only that model's.
+    assert options["effort"] == (("low", "medium", "high", "max"), True)
+
+
+def test_a_model_nobody_uses_any_more_is_not_offered(tmp_path: Path) -> None:
+    from halyard.agents.antigravity.models import used_lately
+
+    home = antigravity_home(tmp_path, {"old": None, "older": None, "new": None})
+    now = time.time()
+    day = 24 * 3600
+    for name, model, age in (
+        ("older", "gemini-3-gone-high", 31 * day),
+        ("old", "gemini-4-carbon-high", 2 * day),
+        ("new", "gemini-4-neon-high", 0),
+    ):
+        log = home / "brain" / name / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps({"type": "PLANNER_RESPONSE", "model": model}) + "\n")
+        os.utime(log, (now - age, now - age))
+
+    assert used_lately(home) == ("gemini-4-neon-high", "gemini-4-carbon-high")
+    assert used_lately(tmp_path / "nothing-here") == ()
+
+
+async def test_a_level_is_the_same_model_under_another_name() -> None:
+    runner = on("gemini-4-neon-high")
+    assert await sent_with(runner) is None, "nothing chosen: the conversation's own answers"
+
+    runner.set_effort("conv-1", "Low")
+
+    assert await sent_with(runner) == "gemini-4-neon-low"
+    assert runner.preferences("conv-1") == ("gemini-4-neon-low", "low")
+    assert await sent_with(runner, "conv-2") is None, "each conversation keeps its own"
+
+
+async def test_a_level_given_back_leaves_the_model_that_was_chosen() -> None:
+    runner = on("gemini-4-neon-high")
+    runner.set_model("conv-1", "gemini-4-carbon-medium")
+    runner.set_effort("conv-1", "low")
+    assert await sent_with(runner) == "gemini-4-carbon-low"
+
+    runner.set_effort("conv-1", None)
+    assert await sent_with(runner) == "gemini-4-carbon-medium"
+
+    # A model brings its own level: one chosen for the last model goes with it.
+    runner.set_effort("conv-1", "low")
+    runner.set_model("conv-1", "gemini-4-hydrogen-high")
+    assert await sent_with(runner) == "gemini-4-hydrogen-high"
+
+    runner.set_effort("conv-1", "low")
+    runner.set_model("conv-1", None)
+    assert await sent_with(runner) is None
+
+
+def test_the_model_in_use_is_read_from_the_last_answer(tmp_path: Path) -> None:
+    from halyard.agents.antigravity.models import model_of
+
+    home = antigravity_home(tmp_path, {"conv-1": "driver"})
+    log = home / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon-high"},
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+        {"type": "RUN_COMMAND", "model": "not an answer"},
+        {"type": "PLANNER_RESPONSE", "status": "RUNNING"},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in records) + "{half a li")
+
+    assert model_of("conv-1", home) == "gemini-4-neon-high"
+    assert model_of("never-heard-of", home) is None
+
+
+# --- stopping a turn ----------------------------------------------------------
+
+
+def test_a_turn_ends_at_the_step_after_it_was_asked_to_and_only_once() -> None:
+    runner = on(None)
+    assert runner.step("conv-1", first=True) is False
+
+    assert runner.stop("conv-1") is True
+
+    assert runner.step("conv-2", first=False) is False, "another conversation's turn goes on"
+    assert runner.step("conv-1", first=False) is True
+    assert runner.turn_ended("conv-1") is True
+    # Whether or not the next message's first call is counted from nothing.
+    assert runner.step("conv-1", first=False) is False, "the next message is answered"
+
+
+def test_there_is_nothing_to_stop_before_a_turn_or_after_it() -> None:
+    runner = on(None)
+    assert runner.stop("conv-1") is False
+
+    runner.step("conv-1", first=True)
+    assert runner.turn_ended("conv-1") is False
+
+    assert runner.stop("conv-1") is False
+
+
+def test_a_stop_that_came_too_late_does_not_reach_the_next_turn() -> None:
+    """Answered before its next step, or cancelled at the desk, which no hook
+    tells of: a stop left standing would end whatever is asked for next."""
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.stop("conv-1")
+    runner.turn_ended("conv-1")
+    assert runner.step("conv-1", first=False) is False
+
+    runner.stop("conv-1")
+    assert runner.step("conv-1", first=True) is False
+    assert runner.step("conv-1", first=False) is False
+
+
+def test_a_turn_waiting_for_a_command_is_stopped_when_that_wakes_it() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.turn_ended("conv-1", still_working=True)
+
+    assert runner.stop("conv-1") is True
+
+    assert runner.step("conv-1", first=True) is True
+
+
+async def test_a_message_sent_to_a_waiting_conversation_takes_the_stop_back() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.turn_ended("conv-1", still_working=True)
+    runner.stop("conv-1")
+
+    await sent_with(runner)
+
+    assert runner.step("conv-1", first=True) is False
+
+
+async def test_a_message_sent_while_a_turn_is_going_leaves_the_stop_standing() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.stop("conv-1")
+
+    await sent_with(runner)
+
+    assert runner.step("conv-1", first=False) is True
+
+
+def test_a_subagent_ends_with_the_conversation_it_works_for() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    assert runner.step("conv-1", first=True, subagent=True) is False
+
+    runner.stop("conv-1")
+
+    assert runner.step("conv-1", first=True, subagent=True) is True
+    assert runner.step("conv-1", first=False) is True, "and the turn itself is still stopped"
 
 
 # --- the bridge --------------------------------------------------------------
@@ -364,55 +633,6 @@ def test_each_runtime_gets_its_own_dialect_and_only_its_own(
     answer = json.loads(buffer.getvalue())
     assert expected_key in answer
     assert forbidden_key not in answer
-
-
-# --- who a message looks like it came from ------------------------------------
-
-
-async def test_the_message_waits_to_be_collected(monkeypatch) -> None:
-    """It is held for the `PreInvocation` hook, which can inject a user turn."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    await runner.send("abc", "uyudun mu?")
-
-    assert runner.take_pending("abc") == ["uyudun mu?"]
-
-
-async def test_a_collected_message_is_not_handed_over_twice(monkeypatch) -> None:
-    """`PreInvocation` fires before *every* model call, so a queue that was not
-    emptied by the reader would put one sentence into every step of the turn."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-    await runner.send("abc", "uyudun mu?")
-
-    runner.take_pending("abc")
-
-    assert runner.take_pending("abc") == []
-
-
-async def test_messages_are_collected_in_the_order_they_were_sent(monkeypatch) -> None:
-    """Two sent while the agent was busy are one turn's worth of context, and
-    read backwards they are a different conversation."""
-    spying(monkeypatch)
-    runner = runner_with_endpoint(monkeypatch)
-
-    await runner.send("abc", "first")
-    await runner.send("abc", "second")
-
-    assert runner.take_pending("abc") == ["first", "second"]
-
-
-async def test_a_message_that_could_not_wake_anything_is_dropped(monkeypatch) -> None:
-    """Nothing woke, so nothing will come and collect it.
-
-    Left queued, it would be injected into whatever turn happened next —
-    possibly hours later, about something else entirely.
-    """
-    runner = runner_with_endpoint(monkeypatch, endpoints=())
-
-    assert await runner.send("abc", "carry on") is False
-    assert runner.take_pending("abc") == []
 
 
 # --- an approval that actually approves --------------------------------------

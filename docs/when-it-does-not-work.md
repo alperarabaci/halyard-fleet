@@ -170,13 +170,51 @@ uv run halyard unwire .
 
 ## Antigravity asks twice
 
-Approve on your phone, and the desktop app asks again. This is why Antigravity
-is not in the supported list: a `run_command` that bypasses the sandbox is
-gated by something no hook can answer, and Antigravity ignores an override that
-tries — deliberately, because honouring one would let whoever controls the hook
-run unsandboxed code on the machine.
+Approve on your phone, and the desktop app asks again. A `run_command` that
+bypasses the sandbox is gated by something no hook can answer, and Antigravity
+ignores an override that tries — deliberately, because honouring one would let
+whoever controls the hook run unsandboxed code on the machine.
+
+So Halyard no longer gates Antigravity: its approvals stay in the app. If you
+still get a card for it, the project was wired by an older release; wire it
+again and the gate comes off:
+
+```bash
+uv run halyard wire .
+```
 
 The measurements are in [Antigravity notes](antigravity-payload-notes.md).
+
+## Messages to Antigravity fail with "Halyard sidecar for Antigravity is not connected"
+
+Operator-initiated messages to Antigravity are delivered by the official
+Antigravity sidecar (`bridge/sidecar.py`), which Antigravity launches only when
+the desktop app is open and the sidecar is enabled in
+`~/.gemini/config/config.json`.
+
+1. Make sure `~/.gemini/config/sidecars/halyard/sidecar.json` is installed:
+   ```bash
+   uv run halyard wire
+   ```
+2. Enable `"halyard"` in `~/.gemini/config/config.json` (Halyard never edits
+   that file for you):
+   ```json
+   {
+     "sidecars": {
+       "halyard": {
+         "enabled": true
+       }
+     }
+   }
+   ```
+3. Restart Antigravity Desktop and run `make doctor` to verify
+   `Halyard sidecar is connected`.
+
+If a manual `/transition` fails while the sidecar is disconnected, Halyard keeps
+the prepared transition text in Telegram so you can paste it in without
+re-running commands or inspections. Conversations started in the `agy` CLI live
+in a separate store (`~/.gemini/antigravity-cli/`) and cannot receive sidecar
+deliveries — reopen the work in the Antigravity desktop app instead.
 
 ## The service is installed and launchd says it does not exist
 

@@ -282,6 +282,31 @@ async def test_a_record_on_a_gpt_model_is_written_on_codex(tmp_path: Path) -> No
     assert claude.asked == []
 
 
+async def test_a_record_on_a_gemini_model_is_written_nowhere(tmp_path: Path) -> None:
+    """Google suspends accounts over automated use of Antigravity: a runner
+    there that could take the turn is not given it, and neither is the
+    default runtime's, which has no such model."""
+    instructions = tmp_path / "pre.md"
+    instructions.write_text("record", encoding="utf-8")
+    transcript(tmp_path / "9f1c2b3a-0000-0000-0000-000000000000.jsonl", ("assistant", "done"))
+    claude, antigravity = FakeRunner("x"), FakeRunner("the record")
+    recorder = Recorder(
+        roots=(tmp_path,),
+        seats=[seat(before_compaction=str(instructions))],
+        runners={"claude-code": claude, "antigravity": antigravity},
+        model="gemini-3-flash",
+    )
+
+    await recorder.write(
+        session_id="9f1c2b3a-0000-0000-0000-000000000000",
+        agent_id="claude-code",
+        session_name="alpha-navigator",
+    )
+
+    assert antigravity.asked == []
+    assert claude.asked == []
+
+
 async def test_a_long_record_is_trimmed_before_it_is_carried(tmp_path: Path) -> None:
     """It goes into a context that was just emptied on purpose. Carrying a long
     one across would refill what the compaction had cleared."""

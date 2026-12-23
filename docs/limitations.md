@@ -36,7 +36,10 @@ on it.
 - **A chat that approves for itself is left to it.** Codex's "approve for me" and
   Claude Code's auto mode were chosen in the chat, so their calls are not asked
   again on the phone: the runtime's own reviewer decides, and the audit log says
-  `call.left_to_agent`. A ZCode chat in "Ask before changes" or "Edit
+  `call.left_to_agent`. What Claude Code's auto mode **refuses** does reach the
+  phone, as a card that allows that one call once. The turn waits for the answer
+  as it does for any card, at the desk too: up to five minutes, and then the
+  refusal stands. A ZCode chat in "Ask before changes" or "Edit
   automatically" is left to its mode, and what the mode asks reaches the phone.
   Refusals such as `HALYARD_REFUSE_AGENT_COMMITS` still
   apply, and Halyard's own turns are always asked. `HALYARD_OVERRIDE_AGENT_APPROVALS:
@@ -81,14 +84,37 @@ on it.
   `caffeinate`, which simply does nothing elsewhere. Windows is untried
   entirely. If you run it somewhere else, `halyard doctor` is the first thing
   to read and the place a wrong assumption will show up.
-- **Antigravity is not shipped.** The adapter works — it gates, it delivers, it
-  brings replies back — but a command approved from your phone is still approved a
-  second time in the desktop app whenever the agent asks to leave the sandbox.
-  Antigravity ignores a hook that tries to grant that, deliberately: honouring it
-  would let whoever controls the hook run unsandboxed code on the machine. That is
-  the right call, so the runtime waits rather than shipping with a second prompt.
-  Everything found along the way is in the
+- **Sending to Antigravity requires the desktop app open with the Halyard sidecar enabled.**
+  Antigravity 2.38.0 keeps its open conversations behind the official sidecar
+  interface (`agentapi send-message --as-user`). `halyard wire` installs
+  `~/.gemini/config/sidecars/halyard/sidecar.json` without editing
+  `~/.gemini/config/config.json`; once you enable `"halyard"` there and restart
+  Antigravity, messages you type and manual `/transition` runs are delivered to
+  open Desktop conversations (never to `agy` CLI conversations, which live in a
+  separate store). Each delivery is attempted once with no automatic retries. If
+  the sidecar is disconnected, Halyard fails fast with a clear error, and a
+  manual `/transition` keeps its prepared text in Telegram so command and
+  inspection output is not lost.
+- **Antigravity's approvals stay in Antigravity.** Halyard brings its replies
+  back and delivers operator-initiated messages through its sidecar, but puts no
+  gate in front of its calls: a command
+  approved from your phone was asked a second time in the desktop app whenever
+  the agent left the sandbox. Antigravity ignores a hook that tries to grant
+  that, deliberately — honouring it would let whoever controls the hook run
+  unsandboxed code on the machine — so a card could only ever make it two
+  approvals instead of one. A question it asks waits in the app, not on your
+  phone, and nothing Halyard decides about a call (`writes:`, refusing a commit)
+  reaches it. Everything found along the way is in the
   [Antigravity notes](antigravity-payload-notes.md).
+- **Halyard never puts work to Antigravity by itself.** Google suspends accounts
+  over automated use of it, so Halyard only carries what you send — a message, a
+  transition you run by hand — and brings the reply back. No inspection, commit
+  message, compaction record or upkeep job runs on a `gemini-…` model, and no
+  workflow step sends to an Antigravity agent. A configuration asking for either
+  is not used: Halyard starts anyway, says what it left out on the phone and in
+  its log, and `halyard doctor` lists it. A workflow whose step can only go to
+  an Antigravity agent is not loaded; one that could go elsewhere is stopped if
+  a run is about to send to one.
 
 ---
 

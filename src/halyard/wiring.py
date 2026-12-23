@@ -36,6 +36,14 @@ WIRING = (
     ("Stop", None, "relay.py", 15),
 )
 
+
+def _wiring_for(runtime: RuntimeSpec) -> tuple:
+    """What this runtime is wired with: the gate unless it keeps its own
+    approvals (`Hooks.gate`), the relay, and its own `hooks.extra`."""
+    shared = WIRING if runtime.hooks.gate else tuple(e for e in WIRING if e[0] != "PreToolUse")
+    return shared + runtime.hooks.extra
+
+
 #: The top-level key a `named`-dialect file gets its hooks under.
 #:
 #: Antigravity's document is not `{"hooks": {...}}` like the other two: each
@@ -201,7 +209,16 @@ def _write(path: Path, config: dict) -> None:
 
 #: The bridge scripts, by name. Enough to recognise a Halyard hook written by
 #: an installation that is not this one.
-_SCRIPTS = frozenset({"hook.sh", "relay.py", "permission_hook.sh", "inject.py"})
+_SCRIPTS = frozenset(
+    {
+        "hook.sh",
+        "relay.py",
+        "permission_hook.sh",
+        "inject.py",
+        "denied.py",
+        "stop_asked.py",
+    }
+)
 
 
 def _is_ours(command: object) -> bool:
@@ -256,6 +273,35 @@ def named_handlers(document: dict, event: str, grouped: tuple[str, ...]) -> list
     return [entry for entry in entries if isinstance(entry, dict)]
 
 
+def _drop_named_unwired(
+    document: dict, grouped: tuple[str, ...], wired: dict[str, str]
+) -> list[str]:
+    """Take out this install's handlers that are not what `wired` — each event's
+    script — says, leaving anybody else's: a gate the runtime now keeps for
+    itself, a hook whose script is gone. The events any were taken from."""
+    taken = []
+    for event in [e for e in list(document) if isinstance(document[e], list)]:
+        entries = document[event]
+
+        def kept(handler: object, script: str | None = wired.get(event)) -> bool:
+            command = handler.get("command") if isinstance(handler, dict) else None
+            return not _is_ours(command) or (script is not None and script in str(command))
+
+        before = len(named_handlers(document, event, grouped))
+        if event in grouped:
+            for group in entries:
+                if isinstance(group, dict):
+                    group["hooks"] = [h for h in group.get("hooks") or [] if kept(h)]
+            entries[:] = [g for g in entries if isinstance(g, dict) and g.get("hooks")]
+        else:
+            entries[:] = [h for h in entries if kept(h)]
+        if len(named_handlers(document, event, grouped)) < before:
+            taken.append(event)
+        if not entries:
+            del document[event]
+    return taken
+
+
 def _wire_antigravity(directory: Path, runtime: RuntimeSpec) -> int:
     """Add the gate to `.agents/hooks.json`, in Antigravity's own shape."""
     path = settings_path(directory, runtime)
@@ -265,7 +311,12 @@ def _wire_antigravity(directory: Path, runtime: RuntimeSpec) -> int:
         raise SystemExit(f"halyard: {path} has a {HOOK_NAME!r} that is not an object.")
 
     added = []
-    for event, _matcher, script_name, timeout in WIRING + runtime.hooks.extra:
+    wired = {event: script for event, _matcher, script, _timeout in _wiring_for(runtime)}
+    for event in _drop_named_unwired(document, runtime.hooks.grouped, wired):
+        # Put there by an older release: a gate the desktop app asks again
+        # behind anyway, or a hook whose script this install no longer has.
+        added.append(f"{event} (taken off: no longer wired)")
+    for event, _matcher, script_name, timeout in _wiring_for(runtime):
         script = BRIDGE_DIR / script_name
         if not script.exists():
             print(f"halyard: {script} is missing from this install")
@@ -380,19 +431,42 @@ def _by_itself(directory: Path, runtime: RuntimeSpec, doing) -> tuple[int, int]:
     return failed, changed
 
 
+def _run_helper(runtime: RuntimeSpec, doing) -> tuple[int, int]:
+    """Run a runtime's machine-level helper install/uninstall hook."""
+    failed = changed = 0
+    for level, text in doing(BRIDGE_DIR):
+        if level == "fail":
+            failed = 1
+        if level == "ok":
+            changed += 1
+        print(f"  {runtime.name}: {text}" if level else f"    {text}")
+    return failed, changed
+
+
 def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
     """Add one runtime's hooks, keeping everything already in its file."""
     if runtime.installs_itself():
         failed, _ = _by_itself(directory, runtime, runtime.install)
-        return failed
+        if failed:
+            return failed
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
+        return 0
     if runtime.hooks.dialect == "named":
-        return _wire_antigravity(directory, runtime)
+        failed = _wire_antigravity(directory, runtime)
+        if failed:
+            return failed
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
+        return 0
     path = settings_path(directory, runtime)
     config = _load(path)
     hooks = config.setdefault("hooks", {})
 
     added = []
-    runtime_wiring = WIRING + runtime.hooks.extra
+    runtime_wiring = _wiring_for(runtime)
     for event, matcher, script_name, timeout in runtime_wiring:
         script = BRIDGE_DIR / script_name
         if not script.exists():
@@ -453,6 +527,9 @@ def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
 
     if not added:
         print(f"  {runtime.name}: already wired ({path})")
+        if runtime.install_helper is not None:
+            helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+            return helper_failed
         return 0
 
     backup = _back_up(path)
@@ -466,6 +543,9 @@ def _wire_one(directory: Path, runtime: RuntimeSpec) -> int:
         # module exists to prevent, and "nothing was reported" is not the
         # same reassurance as "your permissions are still there".
         print(f"    left untouched in that file: {', '.join(kept)}")
+    if runtime.install_helper is not None:
+        helper_failed, _ = _run_helper(runtime, runtime.install_helper)
+        return helper_failed
     return 0
 
 
@@ -531,15 +611,59 @@ def wire(directory: Path, runtimes: tuple[RuntimeSpec, ...] | None = None) -> in
     return 0
 
 
-def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
+def _still_using(directory: Path, runtime: RuntimeSpec) -> list[str]:
+    """The other configured projects this install still has wired for `runtime`."""
+    from halyard.core.config_file import projects
+
+    here, bridge = project_root(directory).resolve(), str(BRIDGE_DIR.resolve())
+    using = []
+    for project in projects():
+        if project.path is None or not project.path.expanduser().is_dir():
+            continue
+        there = project_root(project.path.expanduser()).resolve()
+        hooks = settings_path(there, runtime)
+        if there != here and hooks.is_file() and bridge in hooks.read_text(encoding="utf-8"):
+            using.append(project.name)
+    return using
+
+
+def _drop_helper(directory: Path, runtime: RuntimeSpec) -> int:
+    """Remove what a runtime keeps once for the whole machine — Antigravity's
+    sidecar — unless another project still needs it: taken off with the first
+    project unwired, it stopped every other one's messages. Whether it changed.
+
+    A configuration that cannot be read keeps it too. One left behind does
+    nothing; one taken away is a message that never arrives.
+    """
+    try:
+        using = _still_using(directory, runtime)
+    except Exception as unreadable:
+        using = [f"a project that could not be checked ({unreadable})"]
+    if using:
+        print(f"  {runtime.name}: sidecar kept, still used by {', '.join(using)}")
+        return 0
+    return _run_helper(runtime, runtime.uninstall_helper)[1]
+
+
+def _unwire_one(directory: Path, runtime: RuntimeSpec, *, explicit: bool = False) -> int:
     """Remove only this install's hooks, and nothing else."""
     if runtime.installs_itself():
         _, changed = _by_itself(directory, runtime, runtime.uninstall)
+        if runtime.uninstall_helper is not None and (changed or explicit):
+            helper_changed = _drop_helper(directory, runtime)
+            changed += helper_changed
         return 1 if changed else 0
     if runtime.hooks.dialect == "named":
-        return _unwire_antigravity(directory, runtime)
+        touched = _unwire_antigravity(directory, runtime)
+        if runtime.uninstall_helper is not None and (touched or explicit):
+            helper_changed = _drop_helper(directory, runtime)
+            touched = 1 if (touched or helper_changed) else 0
+        return touched
     path = settings_path(directory, runtime)
     if not path.exists():
+        if runtime.uninstall_helper is not None and explicit:
+            helper_changed = _drop_helper(directory, runtime)
+            return 1 if helper_changed else 0
         return 0
 
     config = _load(path)
@@ -563,6 +687,9 @@ def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
         config.pop("hooks", None)
 
     if not removed:
+        if runtime.uninstall_helper is not None and explicit:
+            helper_changed = _drop_helper(directory, runtime)
+            return 1 if helper_changed else 0
         return 0
 
     backup = _back_up(path)
@@ -573,6 +700,8 @@ def _unwire_one(directory: Path, runtime: RuntimeSpec) -> int:
     kept = sorted(k for k in config if k != "hooks")
     if kept:
         print(f"    left untouched in that file: {', '.join(kept)}")
+    if runtime.uninstall_helper is not None:
+        _drop_helper(directory, runtime)
     return 1
 
 
@@ -583,8 +712,9 @@ def unwire(directory: Path, runtimes: tuple[RuntimeSpec, ...] | None = None) -> 
     after a CLI was removed still points at a bridge, and the next person to
     install that CLI inherits a gate they never asked for.
     """
+    explicit = runtimes is not None
     chosen = runtimes if runtimes is not None else tuple(registry.discover().values())
-    touched = sum(_unwire_one(directory, runtime) for runtime in chosen)
+    touched = sum(_unwire_one(directory, runtime, explicit=explicit) for runtime in chosen)
     if not touched:
         print(f"Nothing of this Halyard install is wired into {project_root(directory)}")
         return 0

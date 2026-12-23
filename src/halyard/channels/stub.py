@@ -116,6 +116,7 @@ class StubChannel:
         session_name: str | None = None,
         project: str | None = None,
         kind: str = "agent",
+        quiet: bool = False,
     ) -> str:
         logger.info("StubChannel message to %s: %s", session_id, text)
         return f"stub-message-{session_id}"

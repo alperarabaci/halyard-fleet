@@ -38,8 +38,15 @@ class FakeTelegramApi:
         self.documents: list[dict] = []
         self.updates: list[list[dict]] = []
         self.commands: tuple[tuple[str, str], ...] = ()
+        self.markups: list[dict] = []
         self.opened = False
         self._next_message_id = 100
+
+    async def edit_message_reply_markup(self, chat_id, message_id, *, reply_markup=None):
+        self.markups.append(
+            {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup}
+        )
+        return {"message_id": message_id}
 
     async def open(self) -> None:
         self.opened = True
@@ -1063,6 +1070,22 @@ async def test_stop_says_when_a_runtime_cannot_be_stopped_yet(tmp_path: Path) ->
     assert "cannot be stopped from here yet" in api.sent[-1]["text"]
 
 
+async def test_stop_says_when_the_turn_ends_later_than_it_was_asked_to(tmp_path: Path) -> None:
+    """A runtime that is stopped between two steps has not stopped yet, and its
+    cards are still asked about."""
+    channel, api, runner, _ = await wired(tmp_path)
+    runner.stops_at_next_step = True
+    runner.working.add("session-nav")
+    request = await an_approval(channel._store, session_id="session-nav", role=Role.NAVIGATOR)
+    await channel.send_approval_request(request)
+
+    await channel._handle_message(typed_in("/stop", NAV_CHAT))
+
+    assert runner.stops == ["session-nav"]
+    assert "<b>Stopping.</b> The agent's turn ends at its next step" in api.sent[-1]["text"]
+    assert await channel._store.resolution_of(request.request_id) is None
+
+
 async def test_stop_waits_for_a_runtime_that_has_to_ask(tmp_path: Path) -> None:
     """opencode's stop is a call to opencode, and it gets the session's
     directory, which is how opencode tells one project's sessions from another's."""
@@ -1502,6 +1525,30 @@ async def test_a_choice_can_be_given_back(tmp_path: Path, value: str) -> None:
     await channel._handle_message(typed_in(f"/model {value}", NAV_CHAT))
 
     assert runner.models.get("session-nav") is None
+
+
+async def test_an_effort_can_be_given_back(tmp_path: Path) -> None:
+    """Its card has a button for it, whatever the levels are."""
+    channel, api, runner, _ = await wired(tmp_path)
+    await channel._handle_message(typed_in("/effort low", NAV_CHAT))
+
+    await channel._handle_message(typed_in("/effort default", NAV_CHAT))
+
+    assert runner.efforts.get("session-nav") is None
+    assert "Cleared" in api.sent[-1]["text"]
+
+
+async def test_a_model_without_levels_says_so_rather_than_its_runtime(tmp_path: Path) -> None:
+    channel, api, runner, _ = await wired(tmp_path)
+    everything = runner.options()
+    runner.options = lambda session_id=None: (
+        everything if session_id is None else {"model": everything["model"]}
+    )
+
+    await channel._handle_message(typed_in("/effort low", NAV_CHAT))
+
+    assert runner.efforts == {}
+    assert "No <b>effort</b> to choose here" in api.sent[-1]["text"]
 
 
 async def test_a_nonsense_effort_is_refused_before_it_costs_a_turn(tmp_path: Path) -> None:
@@ -2617,6 +2664,103 @@ async def test_a_question_card_carries_the_options_as_buttons(tmp_path: Path) ->
     assert labels == ["Red", "Blue"]
 
 
+async def test_one_of_several_questions_says_which_of_how_many(tmp_path: Path) -> None:
+    _channel, api, _qstore, _request = await with_a_question(
+        tmp_path, header="Size", part=2, parts=3
+    )
+
+    assert "SIZE · 2/3]" in api.sent[-1]["text"]
+
+
+async def test_a_lone_question_carries_no_count(tmp_path: Path) -> None:
+    _channel, api, _qstore, _request = await with_a_question(tmp_path, header="Color")
+
+    assert "COLOR]" in api.sent[-1]["text"]
+
+
+async def test_one_of_several_left_unanswered_says_the_desk_asks_them_all(
+    tmp_path: Path,
+) -> None:
+    channel, api, qstore, request = await with_a_question(tmp_path, part=2, parts=2)
+
+    resolution = await qstore.give_up(request.request_id, reason=ResolutionReason.TIMEOUT)
+    await channel.question_ended(request, resolution)
+
+    assert "so all 2 questions are asked there" in api.edits[-1]["text"]
+    assert "2/2 · Which is your favorite color?" in api.edits[-1]["text"]
+
+
+def _labels(markup: dict) -> list[str]:
+    return [b["text"] for row in markup["inline_keyboard"] for b in row]
+
+
+async def test_a_question_taking_several_picks_ticks_them_and_answers_on_done(
+    tmp_path: Path,
+) -> None:
+    channel, api, qstore, request = await with_a_question(
+        tmp_path,
+        options=[Choice(label="Red"), Choice(label="Green"), Choice(label="Blue")],
+        multi_select=True,
+    )
+    assert _labels(api.sent[-1]["reply_markup"]) == ["☐ Red", "☐ Green", "☐ Blue", "Done"]
+    assert "Tick every option that applies" in api.sent[-1]["text"]
+
+    await channel._handle_callback(question_press(request, 2))
+    await channel._handle_callback(question_press(request, 0))
+    await channel._handle_callback(question_press(request, 1))
+    await channel._handle_callback(question_press(request, 1))
+
+    # Ticking rewrites only the buttons, and answers nothing yet.
+    assert _labels(api.markups[-1]["reply_markup"]) == ["☑ Red", "☐ Green", "☑ Blue", "Done"]
+    assert await qstore.resolution_of(request.request_id) is None
+
+    await channel._handle_callback(question_press(request, 3))
+
+    # In the order they were offered, not the order they were ticked.
+    resolution = await qstore.wait_for(request.request_id)
+    assert resolution.answer == "Red, Blue"
+
+
+async def test_done_with_nothing_ticked_answers_nothing(tmp_path: Path) -> None:
+    channel, api, qstore, request = await with_a_question(tmp_path, multi_select=True)
+
+    await channel._handle_callback(question_press(request, len(request.options)))
+
+    assert await qstore.resolution_of(request.request_id) is None
+    assert api.answers[-1]["text"] == "Tick at least one option first."
+
+
+async def test_a_question_taking_several_picks_takes_a_typed_answer_too(tmp_path: Path) -> None:
+    channel, _api, qstore, request = await with_a_question(tmp_path, multi_select=True)
+
+    await channel._handle_message(typed_in("all of them, really", CHAT))
+
+    resolution = await qstore.wait_for(request.request_id)
+    assert resolution.answer == "all of them, really"
+
+
+async def test_a_question_left_at_the_desk_is_said_on_the_phone(tmp_path: Path) -> None:
+    channel, api, _qstore, _request = await with_a_question(tmp_path)
+
+    await channel.question_left_at_desk(
+        session_id="session-1",
+        agent_id="claude-code",
+        project="alpha-engine",
+        role=None,
+        session_name=None,
+        questions=["Which colour?", "Which colour?"],
+        why="two of its questions have the same text",
+    )
+
+    said = api.sent[-1]
+    assert said["chat_id"] == CHAT
+    assert (
+        "waiting on a question at the desk — two of its questions have the same text"
+        in (said["text"])
+    )
+    assert "• Which colour?" in said["text"]
+
+
 async def test_tapping_an_option_answers_with_its_label(tmp_path: Path) -> None:
     channel, api, qstore, request = await with_a_question(tmp_path)
 
@@ -3122,7 +3266,7 @@ async def unreachable(tmp_path: Path, monkeypatch, *, says=(), raises=False):
             raise RuntimeError("the check itself broke")
         return list(says)
 
-    spec = SimpleNamespace(check_available=check_available)
+    spec = SimpleNamespace(check_available=check_available, refuses_unattended="")
     monkeypatch.setattr(runtimes, "get", lambda name: spec if name == "opencode" else None)
     return channel, api, asked
 
@@ -3275,3 +3419,85 @@ async def test_a_card_answered_at_the_desk_says_so_and_loses_its_buttons(setup) 
     [edit] = api.edits
     assert edit["text"].startswith("<b>✅ ALLOWED</b> by opencode, at the desk")
     assert edit["reply_markup"] is None
+
+
+# --- Antigravity takes no work from Halyard by itself -------------------------
+
+
+class _Waiting:
+    """What a workflow's step leaves waiting on its message."""
+
+    def __init__(self) -> None:
+        self.missed_because: list[str] = []
+
+    async def missed(self, reason: str) -> None:
+        self.missed_because.append(reason)
+
+
+async def test_a_workflow_step_is_not_sent_to_an_antigravity_agent(tmp_path: Path) -> None:
+    """Google suspends accounts over automated use of Antigravity, and a run
+    sends its steps by itself. The step is not sent, the chat is told why,
+    and the run hears it went nowhere."""
+    from halyard.core.seats import Seat
+
+    channel, api, runner, _ = await wired(tmp_path)
+    channel._seats = [Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER)]
+    waiting = _Waiting()
+
+    await channel._forward_to_session("develop it", "workflow", DRV_CHAT, None, landing=waiting)
+    await drain()
+
+    assert runner.sent == []
+    assert waiting.missed_because == ["gdrv takes no work from a workflow"]
+    said = api.sent[-1]["text"]
+    assert "Nothing was sent to <b>gdrv</b>: a workflow step sends on its own" in said
+
+
+async def test_a_message_typed_for_an_antigravity_agent_is_delivered_when_allowed(
+    tmp_path: Path,
+) -> None:
+    """Operator-initiated messages go to Antigravity's runner (which delivers
+    through the official sidecar), while unattended workflow steps remain
+    refused above."""
+    from halyard.core.seats import Seat
+
+    channel, _api, runner, _ = await wired(tmp_path)
+    channel._runners["antigravity"] = runner
+    channel._seats = [Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER)]
+
+    await channel._forward_to_session("develop it", "tester", DRV_CHAT, None)
+    await drain()
+
+    assert runner.sent == [("session-drv", "develop it")]
+
+
+async def test_a_manual_transition_preserves_text_when_antigravity_sidecar_is_disconnected(
+    tmp_path: Path,
+) -> None:
+    """If a hand-run `/transition` (such as a 35 KB `close` report) cannot be
+    delivered because the sidecar is disconnected, the prepared text is kept in
+    Telegram rather than discarded — even when run in the target's own chat."""
+    from halyard.agents.antigravity.runner import AntigravityRunner
+    from halyard.agents.base import SessionRef
+    from halyard.channels.telegram.adapter import _SeatDelivery
+    from halyard.core.seats import Seat
+
+    channel, api, _, _ = await wired(tmp_path)
+    ag_runner = AntigravityRunner()
+    ag_runner.resolve = lambda name: SessionRef(session_id="conv-1", name=name, cwd=None)
+    channel._runners["antigravity"] = ag_runner
+    channel._seats = [
+        Seat("gdrv", "antigravity", "a-conversation", DRV_CHAT, Role.DRIVER),
+    ]
+
+    report = "---\n# Close Report\n" + ("Inspection finding line.\n" * 400)
+    delivery = _SeatDelivery(channel, "tester", DRV_CHAT, None, landing=None)
+    await delivery.to_seat("gdrv", report)
+    await drain()
+
+    texts = [sent["text"] for sent in api.sent if sent["chat_id"] == DRV_CHAT]
+    assert any("sidecar" in text.lower() for text in texts)
+    assert any("The prepared text, to paste in:" in text for text in texts)
+    joined = "\n".join(texts)
+    assert "# Close Report" in joined
+    assert "Inspection finding line." in joined

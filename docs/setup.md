@@ -44,6 +44,7 @@ writes the gate, and `halyard doctor` says what is still missing.
 | Codex | hooks in `.codex/hooks.json`, trusted once in Codex | resumes the thread |
 | opencode | a plugin in `.opencode/plugins/`, and `permission` in `opencode.json`; opencode started with `--port 4096` | goes into the opencode that is open |
 | ZCode | hooks in `.zcode/config.json`, trusted once in ZCode | needs `ZCODE_TOKEN` and `ZCODE_MODEL` in `halyard.yaml`; without them the agent takes its messages at the desk |
+| [Antigravity](antigravity.md) | no gate — approvals stay in Antigravity (the reply and `/stop` hooks are in `.agents/hooks.json`) | delivered by the official Halyard sidecar (`~/.gemini/config/sidecars/halyard/sidecar.json`, enabled once in `~/.gemini/config/config.json`) while Antigravity is open; manual use only (no workflows or Gemini inspections) |
 
 Codex and ZCode skip hooks nobody has trusted, without a word; `halyard wire` says how
 to trust them, and never does it itself. opencode's question is on its
@@ -79,7 +80,7 @@ document:
 - Codex: `.codex/hooks.json`
 - opencode: `.opencode/plugins/halyard.ts`, and a `permission` block in `opencode.json` — see [opencode](#opencode)
 - ZCode: `.zcode/config.json` — see [ZCode](#zcode)
-- Antigravity: `.agents/hooks.json`
+- Antigravity: `.agents/hooks.json` (the `Stop` relay, and the `PreInvocation` hook `/stop` works through — its approvals stay in the app) plus the global sidecar definition at `~/.gemini/config/sidecars/halyard/sidecar.json`. Enable `"halyard"` under `"sidecars"` in `~/.gemini/config/config.json` and restart Antigravity so operator-initiated messages can be delivered; Halyard never edits `config.json` itself — see [Antigravity / Gemini](antigravity.md) and [limitations](limitations.md).
 
 **Add the hooks files to the project's `.gitignore`.** They name absolute paths, so a
 committed one arrives on the next machine pointing at a home directory that
@@ -122,6 +123,18 @@ guarantees.
           {
             "type": "command",
             "command": "/absolute/path/to/halyard-fleet/bridge/hook.sh",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "Bash|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/halyard-fleet/bridge/denied.py",
             "timeout": 600
           }
         ]
@@ -186,7 +199,7 @@ gitignored, so a machine-specific path does not break a teammate's checkout.
 >
 > ```json
 > {
->   "hooks": { "PreToolUse": [ ... ], "PreCompact": [ ... ], "SessionStart": [ ... ], "Stop": [ ... ] },
+>   "hooks": { "PreToolUse": [ ... ], "PermissionDenied": [ ... ], "PreCompact": [ ... ], "SessionStart": [ ... ], "Stop": [ ... ] },
 >   "permissions": { "allow": [ "Bash(uv run *)", "..." ] }
 > }
 > ```
@@ -206,6 +219,11 @@ The matcher is a list rather than everything: Bash, the file tools, the question
 and web fetches. `Read` and the client's own tool loading fire too, and gating them would put a
 card in front of every file read. Each of these needs Halyard running, as Bash does; `writes:` and
 `tools:` say which should not have to ask — see [Configuring a project](configuration.md).
+
+**`PermissionDenied` → `denied.py`** asks about a call Claude Code's auto mode refused. A chat in
+auto mode is left to its own reviewer, so without this a refusal is said at the desk and nowhere
+else. The card says what was refused and why; allowing it lets that one call through, once, and the
+agent tries it again. Unanswered, denied, paused, or with Halyard down, the refusal stands.
 
 **`PreCompact` and `SessionStart` → `compaction.py`** keep a session's place across a compaction:
 the first has Halyard write a record about the session, the second hands it back once the summary

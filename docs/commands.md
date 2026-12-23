@@ -9,7 +9,7 @@ What you press on your phone, and what you run on the machine.
 | *(type anything)*, `/chat` | send it into that group's session |
 | `/prompts` | your prompts — `/md` and any others — as buttons, each sent into the session when pressed |
 | `/md` | *(configurable)* have the agent write its answer to a file and pass the path |
-| `/stop` | end what is running here: a project command (a transition's or `/command`'s), and the turn in this chat's agent session with the cards it left open — for Claude Code and Codex, a turn sent from Halyard |
+| `/stop` | end what is running here: a project command (a transition's or `/command`'s), and the turn in this chat's agent session with the cards it left open — for Claude Code and Codex, a turn sent from Halyard; for Antigravity, any turn, at its next step |
 | `/options` | every model and effort level the runtime accepts |
 | `/model`, `/effort` | what answers, and how hard it thinks |
 | `/command` | run one of the project's own commands, and hear how it went |
@@ -50,6 +50,15 @@ own answer. The choice goes straight back into the session, and the picker at
 the desk never appears. Nobody answers in time, or Halyard is paused, and it
 falls back to that picker rather than deciding for you. Claude Code only for now.
 
+Several questions asked together arrive one at a time, each card saying which of
+how many it is (`1/2`, `2/2`), the next once the last is answered. The answers go
+back together after the last one; if the time runs out before that, all of them
+are asked again at the desk. A question that lets you pick more than one option
+shows a box beside each (☐ / ☑) and a **Done** button: tick what applies, then
+Done. A question Halyard receives but cannot put on a card — two in one call
+with the same text, or something breaking on the way — is still said on the
+phone, so you know a session is waiting at the desk.
+
 ## On the machine
 
 | On the machine | |
@@ -67,6 +76,7 @@ falls back to that picker rather than deciding for you. Claude Code only for now
 | `halyard usage` | what the turns Halyard started itself used, by model and purpose |
 | `halyard export` | everything Halyard keeps — `halyard.yaml`, the database, the audit log, prompts, kept inspections, logs, and the files your projects' configuration points at (transition prompts, inspections) — in one dated zip under `export/`, readable by you only; it holds your bot token |
 | `halyard service install` | run it as a launchd service (macOS) that updates itself first |
+| `halyard service restart` | restart it, which is also how it updates; `halyard service stop` stops it and leaves it installed |
 
 `halyard service install` sets up a launchd agent that comes back after a crash
 and after a reboot. Every time it starts it runs `git pull --ff-only`, then
@@ -78,6 +88,19 @@ so the last known-good code still serves. It runs the code it pulls, so point
 the branch at a remote you control; `install` prints which one. `uninstall` and
 `status` do what they say. macOS only — on Linux, run `halyard serve` under a
 systemd unit.
+
+`restart` and `install` leave a running service alone while it is in the middle of
+something — a workflow on its way to an agent or waiting for its reply, a command, a
+turn it started — and list what that is. Wait for it, or go ahead anyway by stopping
+it first: `halyard service stop && halyard service restart`. `stop` never asks. It
+ends the commands and inspections Halyard is running, so a transition they were for is
+sent again by hand; a turn in an agent's own session goes on without Halyard.
+
+The agent is marked `Interactive`, so launchd does not throttle it. A job with
+no type gets CPU and I/O limits, and so does everything it starts: a test suite
+run from the phone took several times as long as in a terminal. An agent
+installed by an older release keeps those limits until `halyard service install`
+runs again; `halyard doctor` says so.
 
 ---
 

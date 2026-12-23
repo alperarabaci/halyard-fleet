@@ -7,13 +7,26 @@ holds to everywhere: a failed update never stops the gate from coming up.
 
 from __future__ import annotations
 
+import io
+import json
 import plistlib
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 from halyard import service
+
+ASKING = service._working
+
+
+@pytest.fixture(autouse=True)
+def idle(monkeypatch) -> None:
+    """Never the Halyard this machine may be running: what it is in the middle
+    of is not a test's to ask, or to depend on."""
+    monkeypatch.setattr(service, "_working", lambda: [])
 
 
 @pytest.fixture
@@ -62,6 +75,17 @@ def test_the_agent_carries_a_path_that_finds_uv(tmp_path: Path) -> None:
     )
 
     assert "/opt/homebrew/bin" in document["EnvironmentVariables"]["PATH"]
+
+
+def test_the_agent_runs_without_launchd_s_cpu_and_io_limits(tmp_path: Path) -> None:
+    """A job that names no `ProcessType` is throttled, and so is everything it
+    starts: a test suite from the phone ran several times slower than in a
+    terminal."""
+    document = plistlib.loads(
+        service.render_plist(tmp_path, "/usr/bin/git", "/opt/homebrew/bin/uv", tmp_path / "l.log")
+    )
+
+    assert document["ProcessType"] == "Interactive"
 
 
 def test_the_path_finds_a_uv_installed_where_uv_installs_itself() -> None:
@@ -256,6 +280,11 @@ def _ok(args):
     return subprocess.CompletedProcess(args, 0, "", "")
 
 
+def _gone(args):
+    """launchd once the service is gone: every order taken, nothing to print."""
+    return subprocess.CompletedProcess(args, 1 if args[0] == "print" else 0, "", "")
+
+
 def test_restarting_a_running_service_uses_kickstart(macos, monkeypatch, tmp_path) -> None:
     """`bootout` returns before launchd has finished, so tearing down and
     bootstrapping again fails on a service that is already up:
@@ -324,6 +353,13 @@ def test_a_bootstrap_that_loses_the_race_is_retried(macos, monkeypatch, tmp_path
     assert len(attempts) == 3
 
 
+def test_a_bootstrap_waits_as_long_as_the_old_service_can_take_to_go() -> None:
+    """The old service finishes the requests it holds before it goes, and a
+    sidecar's long-poll is held for up to 25 seconds. Two seconds of retries
+    left the agent unloaded, and the gate down, after `service install`."""
+    assert service.BOOTSTRAP_ATTEMPTS * service.BOOTSTRAP_PAUSE_SECONDS >= 30
+
+
 def test_a_bootstrap_that_never_succeeds_gives_up_with_what_launchd_said(
     macos, monkeypatch, tmp_path, capsys
 ) -> None:
@@ -352,11 +388,11 @@ def test_stop_leaves_no_disabled_record(macos, monkeypatch, tmp_path, capsys) ->
     unfindable for an afternoon, and this is the command that replaces it."""
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(service, "plist_path", lambda: tmp_path / "agent.plist")
-    monkeypatch.setattr(service, "_launchctl", lambda *a: (calls.append(a), _ok(a))[1])
+    monkeypatch.setattr(service, "_launchctl", lambda *a: (calls.append(a), _gone(a))[1])
 
     assert service.stop() == 0
 
-    assert [args[0] for args in calls] == ["bootout"]
+    assert [args[0] for args in calls] == ["bootout", "print"]
     # And it says what stopping costs, because the gate is down meanwhile.
     assert "deny every command" in capsys.readouterr().out
 
@@ -365,11 +401,105 @@ def test_stop_keeps_the_agent_installed(macos, monkeypatch, tmp_path) -> None:
     plist = tmp_path / "agent.plist"
     plist.write_bytes(b"<plist></plist>")
     monkeypatch.setattr(service, "plist_path", lambda: plist)
-    monkeypatch.setattr(service, "_launchctl", lambda *a: _ok(a))
+    monkeypatch.setattr(service, "_launchctl", lambda *a: _gone(a))
 
     service.stop()
 
     assert plist.exists()
+
+
+def test_stop_returns_once_the_service_is_gone(macos, monkeypatch, tmp_path) -> None:
+    """`bootout` returns sooner, and a `restart` straight after would find the
+    old one still loaded and try to restart what is on its way out."""
+    monkeypatch.setattr(service, "BOOTSTRAP_PAUSE_SECONDS", 0)
+    asked: list[tuple[str, ...]] = []
+
+    def answer(*args: str):
+        if args[0] == "print":
+            asked.append(args)
+            return _gone(args) if len(asked) == 3 else _ok(args)
+        return _ok(args)
+
+    monkeypatch.setattr(service, "_launchctl", answer)
+
+    assert service.stop() == 0
+    assert len(asked) == 3
+
+
+def test_stop_does_not_say_stopped_of_a_service_that_will_not_go(
+    macos, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(service, "BOOTSTRAP_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(service, "_launchctl", lambda *a: _ok(a))
+
+    assert service.stop() == 1
+    assert "still going" in capsys.readouterr().out
+
+
+# --- not while it is in the middle of something -------------------------------
+
+
+@pytest.mark.parametrize("command", [service.restart, service.install])
+def test_a_service_in_the_middle_of_something_is_left_running(
+    macos, monkeypatch, tmp_path, capsys, command
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    plist = tmp_path / "agent.plist"
+    plist.write_bytes(b"<plist></plist>")
+    monkeypatch.setattr(service, "plist_path", lambda: plist)
+    monkeypatch.setattr(service, "log_path", lambda: tmp_path / "service.log")
+    monkeypatch.setattr(service, "_repo_root", lambda _: tmp_path)
+    monkeypatch.setattr(service.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(service, "_launchctl", lambda *a: (calls.append(a), _ok(a))[1])
+    monkeypatch.setattr(service, "_working", lambda: ["workflow close in app: waiting for nav"])
+
+    assert command() == 1
+
+    assert {args[0] for args in calls} == {"print"}, "nothing was taken down"
+    assert plist.read_bytes() == b"<plist></plist>"
+    said = capsys.readouterr().out
+    assert "workflow close in app: waiting for nav" in said
+    assert "halyard service stop && halyard service restart" in said
+
+
+def test_a_stopped_service_starts_whatever_else_answers(macos, monkeypatch, tmp_path) -> None:
+    """Which is the way through: stop it, then start it."""
+    plist = tmp_path / "agent.plist"
+    plist.write_bytes(b"<plist></plist>")
+    monkeypatch.setattr(service, "plist_path", lambda: plist)
+    monkeypatch.setattr(service, "_launchctl", lambda *a: _gone(a))
+    monkeypatch.setattr(service, "_working", lambda: ["a turn in nav"])
+
+    assert service.restart() == 0
+
+
+def test_what_it_is_in_the_middle_of_is_asked_of_the_running_one(monkeypatch) -> None:
+    asked = []
+
+    def answer(url, timeout):
+        asked.append(url)
+        return io.BytesIO(json.dumps({"status": "ok", "working": ["a turn in nav"]}).encode())
+
+    monkeypatch.setenv("HALYARD_URL", "http://127.0.0.1:1/")
+    monkeypatch.setattr(urllib.request, "urlopen", answer)
+
+    assert ASKING() == ["a turn in nav"]
+    assert asked == ["http://127.0.0.1:1/health"]
+
+
+@pytest.mark.parametrize("body", [b'{"status": "ok"}', b"not json", b"[]", None])
+def test_one_that_cannot_say_never_stands_in_the_way(monkeypatch, body) -> None:
+    """Hung, gone, or older than the question: what a restart is for."""
+
+    def answer(url, timeout):
+        if body is None:
+            raise urllib.error.URLError("refused")
+        return io.BytesIO(body)
+
+    monkeypatch.setenv("HALYARD_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(urllib.request, "urlopen", answer)
+
+    assert ASKING() == []
 
 
 # --- what the service can find, as opposed to what this shell can -------------
@@ -442,6 +572,42 @@ def test_doctor_reports_where_this_shell_finds_it_instead(tmp_path: Path) -> Non
     assert any("this shell finds" in line for line in lines)
 
 
+def test_doctor_warns_about_an_agent_installed_before_it_said_interactive(
+    tmp_path: Path,
+) -> None:
+    """The plist is written once, at install. One from an older release keeps
+    every command it starts throttled until it is installed again."""
+    from halyard import doctor
+
+    bin_dir = tmp_path / "bin"
+    for tool in doctor.SERVICE_NEEDS:
+        _tool(bin_dir, tool)
+
+    lines, problems = doctor.check_service_path(_agent_with(str(bin_dir), tmp_path))
+
+    assert problems == 0, "slower, not broken"
+    assert any("launchd's CPU and I/O limits" in line for line in lines)
+    assert lines[-1].strip() == "halyard service install"
+
+
+def test_doctor_says_nothing_of_limits_for_an_interactive_agent(tmp_path: Path) -> None:
+    from halyard import doctor
+
+    bin_dir = tmp_path / "bin"
+    for tool in doctor.SERVICE_NEEDS:
+        _tool(bin_dir, tool)
+    plist = tmp_path / "com.halyard.fleet.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {"EnvironmentVariables": {"PATH": str(bin_dir)}, "ProcessType": "Interactive"}
+        )
+    )
+
+    lines, _ = doctor.check_service_path(plist)
+
+    assert not any("limits" in line for line in lines)
+
+
 def test_doctor_survives_a_plist_it_cannot_parse(tmp_path: Path) -> None:
     """Nothing in the gate depends on this check."""
     from halyard import doctor
@@ -453,3 +619,33 @@ def test_doctor_survives_a_plist_it_cannot_parse(tmp_path: Path) -> None:
 
     assert problems == 0
     assert lines and "could not read" in lines[0]
+
+
+# --- how long stopping takes ---------------------------------------------------
+
+
+def test_stopping_is_over_before_launchd_kills_the_service(monkeypatch, tmp_path) -> None:
+    """An open card holds a request, and stopping waited for it without a limit:
+    launchd killed the process twenty seconds later, before it had ended what it
+    was running, and an inspection went on without it."""
+    from halyard import __main__ as main
+    from halyard.channels.telegram import adapter
+
+    served: dict = {}
+    monkeypatch.setattr(main.uvicorn, "run", lambda app, **how: served.update(how))
+    monkeypatch.setattr(main, "create_app", lambda settings: None)
+    monkeypatch.setattr(main, "configure_logging", lambda **_: None)
+    monkeypatch.setattr(main, "prune_bridge_logs", lambda *_, **__: None)
+    monkeypatch.setattr(main.sys, "argv", ["halyard", "serve"])
+    for name, value in (
+        ("HALYARD_CHANNEL", "stub_deny"),
+        ("HALYARD_KEEP_AWAKE", "false"),
+        ("HALYARD_DB_PATH", str(tmp_path / "halyard.db")),
+        ("HALYARD_AUDIT_LOG", str(tmp_path / "audit.jsonl")),
+    ):
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(tmp_path)
+
+    main.main()
+
+    assert served["timeout_graceful_shutdown"] + adapter.ENDED_WITHIN_SECONDS < 20

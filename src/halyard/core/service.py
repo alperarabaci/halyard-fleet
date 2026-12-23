@@ -15,14 +15,16 @@ exception escaping this method would eventually become an approval.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from halyard.core import grants, reads, refusals
+from halyard.core import grants, last_said, reads, refusals
 from halyard.core.approvals import (
     ApprovalRequest,
     ApprovalStore,
@@ -32,6 +34,7 @@ from halyard.core.approvals import (
 from halyard.core.audit import (
     AuditLog,
     agent_message,
+    allowed_once,
     approval_requested,
     approval_resolved,
     bridge_error,
@@ -46,7 +49,7 @@ from halyard.core.audit import (
 from halyard.core.events import RiskLevel, Role
 from halyard.core.gate import Gate
 from halyard.core.policy import Policy
-from halyard.core.questions import Choice, QuestionStore
+from halyard.core.questions import Asked, Choice, QuestionStore
 from halyard.core.redaction import Redactor
 from halyard.core.registry import SessionRegistry
 
@@ -55,6 +58,11 @@ logger = logging.getLogger(__name__)
 #: How long the answer to a card with no deadline is kept for the call that
 #: asks it again. Comfortably longer than a bridge waits between two calls.
 ANSWER_KEPT_SECONDS = 600
+
+#: How long a yes to a call the agent's own reviewer refused waits for the
+#: agent to try it again. Measured, that takes seconds; a model thinking hard
+#: takes longer, and a yes left lying about is worth less every minute.
+ALLOWED_ONCE_SECONDS = 300
 
 
 def project_name(project_dir: str | None, cwd: str | None, configured: str) -> str:
@@ -237,27 +245,132 @@ class QuestionService:
         project_dir: str | None = None,
         role: Role | None = None,
         session_name: str | None = None,
+        multi_select: bool = False,
     ) -> QuestionOutcome:
         """Ask a person to choose, and answer. Never raises."""
+        where = {
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "cwd": cwd,
+            "project_dir": project_dir,
+            "role": role,
+            "session_name": session_name,
+        }
         try:
             return await self._ask(
-                session_id=session_id,
-                agent_id=agent_id,
+                **where,
                 question=question,
                 options=options,
                 header=header,
                 tool_use_id=tool_use_id,
-                cwd=cwd,
-                project_dir=project_dir,
-                role=role,
-                session_name=session_name,
+                multi_select=multi_select,
             )
         except Exception:
             # The outer net. Anything unhandled becomes "no answer", which is the
             # safe direction here: the terminal picker is still standing and gets
-            # the choice.
+            # the choice — and the phone is told it is waiting there.
             logger.exception("Question failed unexpectedly; falling back to the terminal")
+            await self._left_at_desk(
+                where, [question], "something went wrong here; Halyard's log says what"
+            )
             return QuestionOutcome(answer=None)
+
+    async def ask_several(
+        self,
+        *,
+        session_id: str,
+        agent_id: str,
+        questions: list[Asked],
+        tool_use_id: str | None = None,
+        cwd: str | None = None,
+        project_dir: str | None = None,
+        role: Role | None = None,
+        session_name: str | None = None,
+    ) -> dict[str, str] | None:
+        """Ask the questions of one call one after another, and answer them all
+        together — or none of them. Never raises.
+
+        Claude Code asks up to four at once and takes their answers in one
+        piece, keyed by each question's text: measured on 2.1.310, a hook
+        answering two in one `answers` object, one of them in words of its
+        own, was taken as the person's choice for both. So they go out in turn,
+        each card saying which of how many it is, under the deadline the first
+        one starts: the bridge waits on all of them in one request, and that
+        request may not outlast a single question's. The first left unanswered
+        sends the whole call back to the desk, since what it does with half of
+        them was never measured, and a picker that asks everything again is
+        the outcome already known to be safe.
+        """
+        where = {
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "cwd": cwd,
+            "project_dir": project_dir,
+            "role": role,
+            "session_name": session_name,
+        }
+        texts = [asked.question for asked in questions]
+        if len(set(texts)) != len(texts):
+            # The answers are keyed by the question's text: two the same would
+            # share one answer.
+            await self._left_at_desk(
+                where,
+                texts,
+                "two of its questions have the same text, so one answer would do for both",
+            )
+            return None
+        try:
+            until = self._store.deadline()
+            answers: dict[str, str] = {}
+            for part, asked in enumerate(questions, start=1):
+                outcome = await self._ask(
+                    **where,
+                    question=asked.question,
+                    options=asked.options,
+                    header=asked.header,
+                    tool_use_id=tool_use_id,
+                    part=part,
+                    parts=len(questions),
+                    until=until,
+                    multi_select=asked.multi_select,
+                )
+                if outcome.answer is None:
+                    return None
+                answers[asked.question] = outcome.answer
+            return answers
+        except Exception:
+            logger.exception("Questions failed unexpectedly; falling back to the terminal")
+            await self._left_at_desk(
+                where, texts, "something went wrong here; Halyard's log says what"
+            )
+            return None
+
+    async def _left_at_desk(self, where: dict, texts: list[str], why: str) -> None:
+        """Tell the phone that a question it was not asked is waiting at the desk.
+
+        For a question that reached Halyard and could not be put on a card. The
+        desk picker has it, and somebody away from the desk would otherwise not
+        know a session is waiting on them. Not for a paused gate, which is
+        somebody choosing the desk, nor a deadline, whose card says so already.
+        Best effort: a channel that cannot take this could not take the card
+        either.
+        """
+        tell = getattr(self._channel, "question_left_at_desk", None)
+        if tell is None:
+            return
+        try:
+            role = seat_of(where.get("role"), where.get("session_name"), self._seats)
+            await tell(
+                session_id=where.get("session_id"),
+                agent_id=where.get("agent_id"),
+                project=project_name(where.get("project_dir"), where.get("cwd"), self._project),
+                role=role,
+                session_name=where.get("session_name"),
+                questions=texts,
+                why=why,
+            )
+        except Exception:
+            logger.warning("Could not say a question was left at the desk", exc_info=True)
 
     async def _ask(
         self,
@@ -272,6 +385,10 @@ class QuestionService:
         project_dir: str | None,
         role: Role | None,
         session_name: str | None,
+        part: int | None = None,
+        parts: int | None = None,
+        until: datetime | None = None,
+        multi_select: bool = False,
     ) -> QuestionOutcome:
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
@@ -301,6 +418,10 @@ class QuestionService:
             tool_use_id=tool_use_id,
             role=role,
             session_name=session_name,
+            part=part,
+            parts=parts,
+            until=until,
+            multi_select=multi_select,
         )
 
         # Best effort, unlike the approval path. An approval that cannot be
@@ -330,6 +451,31 @@ class QuestionService:
             logger.exception("Audit write failed for %s", record.action.value)
             return False
         return True
+
+
+#: How much of what went wrong is said in the chat.
+ERROR_SHOWN = 300
+
+
+def _stopped_without_a_reply(who: str, why: str, error: str) -> str:
+    """One line for the chat, and the start of the error under it. `why` is the
+    runtime's own word — `MAX_INVOCATIONS` — said as words."""
+    said = (
+        f"⚠️ The turn in <b>{html.escape(who)}</b> stopped without a reply: "
+        f"{html.escape(why.replace('_', ' ').lower())}."
+    )
+    shown = error.strip()[:ERROR_SHOWN]
+    return f"{said}\n\n<pre>{html.escape(shown)}</pre>" if shown else said
+
+
+def _stopped_as_asked(who: str, still_working: bool) -> str:
+    said = f"⏹ The turn in <b>{html.escape(who)}</b> has stopped."
+    if not still_working:
+        return said
+    return (
+        f"{said} Something it started is still running, and may wake it when it ends: "
+        "<code>/stop</code> again then."
+    )
 
 
 class MessageRelay:
@@ -371,12 +517,24 @@ class MessageRelay:
         session_id: str,
         agent_id: str,
         text: str,
+        stopped: str = "",
+        asked: bool = False,
+        error: str = "",
+        still_working: bool = False,
         cwd: str | None = None,
         project_dir: str | None = None,
         role: Role | None = None,
         session_name: str | None = None,
     ) -> bool:
-        """Send an agent's reply out. Returns whether it was delivered."""
+        """Send an agent's reply out. Returns whether it was delivered.
+
+        Or, for a turn that `stopped` without one, say that it did and why:
+        Halyard's words, not the agent's. Said by nobody, a turn that ran out
+        of its limits or hit an error looked from the phone like one still
+        going. One that `/stop` `asked` for is said to have stopped, and no
+        more. A reply given while the agent is `still_working` arrives without
+        a sound, as what only says how something is getting on does.
+        """
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
         if (own := self._registry.own(session_id)) is not None:
@@ -404,6 +562,21 @@ class MessageRelay:
                 # Someone who has taken the decisions back to the keyboard does
                 # not want the replies buzzing on a device they are not looking at.
                 return False
+            if stopped:
+                who = session_name or agent_id
+                return await self._deliver(
+                    session_id,
+                    _stopped_as_asked(who, still_working)
+                    if asked
+                    else _stopped_without_a_reply(who, stopped, self._redactor.redact(error).text),
+                    role,
+                    agent_id=agent_id,
+                    session_name=session_name,
+                    project=project,
+                    kind=last_said.HALYARD,
+                )
+            if still_working:
+                logger.info("%s in %s stopped with work still running", agent_id, session_id)
             masked = self._redactor.redact(text)
             delivered = await self._deliver(
                 session_id,
@@ -412,6 +585,7 @@ class MessageRelay:
                 agent_id=agent_id,
                 session_name=session_name,
                 project=project,
+                **({"quiet": True} if still_working else {}),
             )
         except Exception:
             logger.exception("Could not relay a message from %s", session_id)
@@ -458,6 +632,7 @@ class MessageRelay:
         agent_id: str,
         session_name: str | None,
         project: str | None = None,
+        **how,
     ) -> bool:
         try:
             # Always as messages, however long. A reply arriving as a file has
@@ -470,6 +645,7 @@ class MessageRelay:
                 agent_id=agent_id,
                 session_name=session_name,
                 project=project,
+                **how,
             )
         except Exception:
             logger.exception("Channel refused a relayed message from %s", session_id)
@@ -510,6 +686,10 @@ class ApprovalService:
         #: question can be dropped long before anybody answers; the same
         #: question asked again finds the card already out for it.
         self._waiting: dict[str, asyncio.Task[ApprovalOutcome]] = {}
+        #: Calls a person allowed after the agent's own reviewer refused them,
+        #: by session, tool and a digest of the whole call, until when each
+        #: may still be spent. In memory only: a restart forgets a yes.
+        self._allowed_once: dict[tuple[str, str, str], float] = {}
         #: Cards being closed beside their answers — see `_card_ended`.
         self._closing: set[asyncio.Task] = set()
         # Each configured project's `runs:`, by where the project is — every
@@ -649,6 +829,8 @@ class ApprovalService:
         permission_mode: str | None = None,
         hook_event: str | None = None,
         agent_approves: bool = False,
+        refused_by_agent: bool = False,
+        call_digest: str | None = None,
     ) -> ApprovalOutcome:
         """Ask for permission, and answer. Never raises."""
         try:
@@ -671,6 +853,8 @@ class ApprovalService:
                 permission_mode=permission_mode,
                 hook_event=hook_event,
                 agent_approves=agent_approves,
+                refused_by_agent=refused_by_agent,
+                call_digest=call_digest,
             )
         except Exception:
             # The outer net. Anything not handled below still has to come out of
@@ -741,6 +925,8 @@ class ApprovalService:
         permission_mode: str | None = None,
         hook_event: str | None = None,
         agent_approves: bool = False,
+        refused_by_agent: bool = False,
+        call_digest: str | None = None,
     ) -> ApprovalOutcome:
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
@@ -805,6 +991,26 @@ class ApprovalService:
                 reason="Halyard is paused; this was not relayed for approval.",
             )
 
+        # A person already said yes to this very call, after the chat's own
+        # reviewer had refused it: once, and only once it is written down.
+        # Left to the reviewer again it would be refused again — measured.
+        if not refused_by_agent and self._take_allowed_once(session_id, tool, call_digest):
+            shown = self._redactor.prepare(command).full
+            if await self._try_to_record(
+                allowed_once(
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    project=project,
+                    tool=tool,
+                    command=shown,
+                    cwd=cwd or project_dir or "",
+                )
+            ):
+                return ApprovalOutcome(
+                    decision=BridgeDecision.ALLOW,
+                    reason="Allowed by a person for this one call.",
+                )
+
         # The chat approves for itself — the person chose that there, Codex's
         # "approve for me" or Claude Code's auto mode — so this is left to it,
         # as a pause leaves everything. A ZCode chat is left to its mode, whose
@@ -814,6 +1020,7 @@ class ApprovalService:
         # `HALYARD_OVERRIDE_AGENT_APPROVALS` puts every call back here.
         if (
             agent_approves
+            and not refused_by_agent
             and not self._override_agent_approvals
             and self._registry.own(session_id) is None
         ):
@@ -861,16 +1068,22 @@ class ApprovalService:
             file_paths=file_paths,
         )
         # A grant goes through only once it is written down: one the audit log
-        # could not take is a card instead.
-        if grant is not None and await self._recorded(
-            grant,
-            session_id=session_id,
-            agent_id=agent_id,
-            project=project,
-            tool=tool,
-            matched=classification.matched,
-            command=prepared.full,
-            cwd=cwd or project_dir or "",
+        # could not take is a card instead. And never for a call the agent's
+        # own reviewer refused: a rule written for calls nobody objected to is
+        # not an answer to an objection, so a person gives it.
+        if (
+            grant is not None
+            and not refused_by_agent
+            and await self._recorded(
+                grant,
+                session_id=session_id,
+                agent_id=agent_id,
+                project=project,
+                tool=tool,
+                matched=classification.matched,
+                command=prepared.full,
+                cwd=cwd or project_dir or "",
+            )
         ):
             self._uncarded(
                 session_id=session_id,
@@ -906,6 +1119,11 @@ class ApprovalService:
             hook_event=(hook_event or None) and hook_event[:64],
         )
 
+        if refused_by_agent:
+            outcome = await self._carry(request)
+            if outcome.allowed and call_digest:
+                self._allow_once(session_id, tool, call_digest)
+            return outcome
         if request.expires_at is not None:
             return await self._carry(request)
         # No deadline, so the call that carried the question may be dropped
@@ -921,6 +1139,20 @@ class ApprovalService:
             )
         )
         return await asyncio.shield(waiting)
+
+    def _allow_once(self, session_id: str, tool: str, digest: str) -> None:
+        """Remember a person's yes to a refused call, for the one retry of it."""
+        now = time.monotonic()
+        self._allowed_once = {k: until for k, until in self._allowed_once.items() if until > now}
+        self._allowed_once[(session_id, tool, digest)] = now + ALLOWED_ONCE_SECONDS
+
+    def _take_allowed_once(self, session_id: str, tool: str, digest: str | None) -> bool:
+        """Whether this very call was allowed once and not yet run. Asking
+        spends it, so nothing runs twice on one yes."""
+        if not digest:
+            return False
+        until = self._allowed_once.pop((session_id, tool, digest), None)
+        return until is not None and until > time.monotonic()
 
     def _uncarded(
         self,

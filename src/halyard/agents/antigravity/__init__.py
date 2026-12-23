@@ -2,10 +2,10 @@
 
 import shutil
 
+from halyard.agents.antigravity import sidecar
 from halyard.agents.antigravity.runner import (
     AntigravityRunner,
     find_antigravity_binary,
-    language_server_endpoints,
 )
 from halyard.agents.antigravity.sessions import find_session, list_named_sessions
 from halyard.agents.base import SessionRef
@@ -28,19 +28,55 @@ def _runner(settings=None) -> AntigravityRunner:
     return AntigravityRunner()
 
 
-def _check_available(**_) -> list[tuple[str, str]]:
-    """Installed, and open.
+def _claims_model(model: str) -> bool:
+    """`gemini-3-pro`, `gemini-3-flash`: the models only Antigravity runs here.
 
-    The second half is a warning rather than a failure: the gate works whether
-    or not the application is running, and only delivery needs it. Said out
-    loud because this is the one runtime with no CLI to fall back on, so a
-    closed application means messages simply do not arrive.
+    Claimed so that a one-shot turn naming one is known to be asked of
+    Antigravity and refused for it — see `UNATTENDED` — rather than handed to
+    the default runtime, which has no such model and fails the turn with
+    nothing to say why.
     """
+    return model.strip().lower().startswith("gemini-")
+
+
+#: Why Halyard puts no work to Antigravity by itself. What a person sends goes,
+#: a hand-run transition among it, and replies come back; an inspection, a
+#: commit message or a workflow step would be Halyard driving it unattended.
+UNATTENDED = (
+    "Google suspends accounts over automated use of Antigravity, so Halyard only "
+    "carries what a person sends it and what it says back"
+)
+
+
+def _check_available(health: dict | None = None, **_) -> list[tuple[str, str]]:
+    """Installed, and — when the control plane answered — whether the sidecar is connected."""
     if find_antigravity_binary() is None:
         return [("fail", "Antigravity is not installed on this machine")]
-    if not language_server_endpoints():
-        return [("warn", "Antigravity is not running, so nothing can be sent")]
-    return []
+    if not isinstance(health, dict):
+        return []
+    outbox = health.get("outbox_connected")
+    if not isinstance(outbox, dict) or "antigravity" not in outbox:
+        return []
+    if outbox["antigravity"]:
+        return [("ok", "Halyard sidecar is connected")]
+    lines = [
+        (
+            "warn",
+            "Halyard sidecar is not connected — messages cannot be sent until "
+            "Antigravity is open with the sidecar enabled",
+        )
+    ]
+    if not sidecar.is_enabled():
+        lines.append(
+            (
+                "",
+                f'enable "{sidecar.SIDECAR_ID}" under "sidecars" in '
+                f"{sidecar.user_config_path()} and restart Antigravity",
+            )
+        )
+    else:
+        lines.append(("", "open or restart Antigravity so it launches the sidecar"))
+    return lines
 
 
 def _check_session(ref, **_) -> list[tuple[str, str]]:
@@ -76,11 +112,10 @@ def _check_session(ref, **_) -> list[tuple[str, str]]:
 #: `Stop` written in the grouped shape has no `command` where Antigravity looks
 #: for one, so the relay never runs while everything reports itself wired.
 #:
-#: `PreInvocation` is Antigravity-only, and it is how a person gets a word in.
-#: It is the one hook that answers with `injectSteps`, and a
-#: `{"userMessage": ...}` step is the only way text enters a conversation as a
-#: turn somebody typed — `agentapi send-message` can file a `SYSTEM_MESSAGE`
-#: and nothing else.
+#: The relay and the hook that ends a turn `/stop` was pressed for are wired in
+#: `.agents/hooks.json` (no gate — see `gate=False`), alongside the global sidecar
+#: definition installed by `install_helper` for operator-initiated message
+#: delivery.
 RUNTIME = RuntimeSpec(
     name="antigravity",
     human="Antigravity",
@@ -90,10 +125,15 @@ RUNTIME = RuntimeSpec(
         settings=".agents/hooks.json",
         matcher="run_command",
         dialect="named",
-        extra=(("PreInvocation", None, "inject.py", 15),),
         grouped=("PreToolUse", "PostToolUse"),
         disableable=True,
         guarded=(".agents",),
+        # Its approvals stay in its own prompts. A command leaving the sandbox
+        # is asked again in the desktop app however the hook answers — the
+        # app ignores a hook that tries to grant that, deliberately — so a
+        # card on the phone only ever made it two approvals instead of one.
+        gate=False,
+        extra=(("PreInvocation", None, "stop_asked.py", 10),),
     ),
     runner=_runner,
     find_session=late("halyard.agents.antigravity", "find_session"),
@@ -102,6 +142,11 @@ RUNTIME = RuntimeSpec(
     sessions_hint="the conversation names in the Antigravity application",
     check_available=_check_available,
     check_session=_check_session,
+    check_wired=sidecar.check_wired,
+    install_helper=sidecar.install,
+    uninstall_helper=sidecar.uninstall,
+    claims_model=_claims_model,
+    refuses_unattended=UNATTENDED,
 )
 
 __all__ = [
@@ -110,6 +155,5 @@ __all__ = [
     "SessionRef",
     "find_antigravity_binary",
     "find_session",
-    "language_server_endpoints",
     "list_named_sessions",
 ]

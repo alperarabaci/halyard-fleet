@@ -444,10 +444,14 @@ def test_antigravity_hooks_are_keyed_by_name_not_wrapped(tmp_path: Path) -> None
     written = antigravity_hooks(project)
     assert list(written) == ["halyard"]
     assert "hooks" not in written
-    assert set(written["halyard"]) == {"PreToolUse", "Stop", "PreInvocation"}
+    # Its replies, and what `/stop` ends a turn with. No gate, since its
+    # approvals stay in the app.
+    assert set(written["halyard"]) == {"Stop", "PreInvocation"}
+    [stopping] = written["halyard"]["PreInvocation"]
+    assert stopping["command"] == str(wiring.BRIDGE_DIR / "stop_asked.py")
 
 
-def test_pretooluse_is_grouped_and_stop_is_flat(tmp_path: Path) -> None:
+def test_stop_is_flat(tmp_path: Path) -> None:
     """The difference that would otherwise cost the relay silently.
 
     Antigravity groups the tool events behind a `matcher` and takes every other
@@ -460,10 +464,46 @@ def test_pretooluse_is_grouped_and_stop_is_flat(tmp_path: Path) -> None:
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
     spec = antigravity_hooks(project)["halyard"]
 
-    assert spec["PreToolUse"][0]["matcher"] == "run_command"
-    assert spec["PreToolUse"][0]["hooks"][0]["command"].endswith("hook.sh")
     assert "hooks" not in spec["Stop"][0], "Stop takes handlers directly"
     assert spec["Stop"][0]["command"].endswith("relay.py")
+
+
+def test_what_an_older_release_wired_and_this_one_does_not_is_taken_off(
+    tmp_path: Path,
+) -> None:
+    """A gate, which made every call two approvals, a card and the app's own;
+    and a `PreInvocation` script that delivered what goes another way now, in
+    the place of the one wired there today.
+    Another tool's gate, under its own name, is not Halyard's to take."""
+    project = repo(tmp_path)
+    (project / ".agents").mkdir()
+    ours = str(wiring.BRIDGE_DIR / "hook.sh")
+    relay = str(wiring.BRIDGE_DIR / "relay.py")
+    inject = str(wiring.BRIDGE_DIR / "inject.py")
+    (project / ".agents" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "halyard": {
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": ours}]}],
+                    "PreInvocation": [{"command": inject}],
+                    "Stop": [{"command": relay}],
+                },
+                "safety-gate": {
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "/x.sh"}]}]
+                },
+            }
+        )
+    )
+
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+
+    written = antigravity_hooks(project)
+    assert set(written["halyard"]) == {"Stop", "PreInvocation"}
+    assert [h["command"] for h in written["halyard"]["Stop"]] == [relay]
+    assert [h["command"] for h in written["halyard"]["PreInvocation"]] == [
+        str(wiring.BRIDGE_DIR / "stop_asked.py")
+    ]
+    assert written["safety-gate"]["PreToolUse"][0]["hooks"][0]["command"] == "/x.sh"
 
 
 def test_another_tools_hooks_in_that_file_survive(tmp_path: Path) -> None:
@@ -510,8 +550,8 @@ def test_wiring_antigravity_twice_does_not_duplicate_the_hook(tmp_path: Path) ->
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
 
     spec = antigravity_hooks(project)["halyard"]
-    assert len(spec["PreToolUse"]) == 1
-    assert len(spec["Stop"]) == 1
+    assert set(spec) == {"Stop", "PreInvocation"}
+    assert len(spec["Stop"]) == len(spec["PreInvocation"]) == 1
 
 
 def test_unwiring_antigravity_removes_the_whole_name(tmp_path: Path) -> None:
@@ -540,6 +580,138 @@ def test_unwiring_antigravity_leaves_somebody_elses_hook_alone(tmp_path: Path) -
     written = antigravity_hooks(project)
     assert written["safety-gate"]["PreToolUse"][0]["hooks"][0]["command"] == "/other/check.sh"
     assert "halyard" not in written
+
+
+def test_wiring_antigravity_installs_sidecar_and_never_edits_user_config(
+    tmp_path: Path, capsys
+) -> None:
+    """`halyard wire` installs `~/.gemini/config/sidecars/halyard/sidecar.json`
+    pointing at `bridge/sidecar.py`, leaves `config.json` untouched, and tells
+    the user how to enable the sidecar."""
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    config_file = sidecar.user_config_path()
+    assert not config_file.exists()
+
+    assert wiring.wire(project, runtimes=(ANTIGRAVITY,)) == 0
+
+    sidecar_file = sidecar.sidecar_path()
+    assert sidecar_file.is_file()
+    document = json.loads(sidecar_file.read_text(encoding="utf-8"))
+    assert document["command"] == "python3"
+    assert document["args"] == [str((wiring.BRIDGE_DIR / "sidecar.py").resolve())]
+    assert document["restart_policy"] == "always"
+    # User consent boundary: never auto-enable in ~/.gemini/config/config.json.
+    assert not config_file.exists()
+    out = capsys.readouterr().out
+    assert "not enabled" in out
+    assert '"enabled": true' in out
+
+
+def test_wiring_antigravity_twice_is_idempotent_for_sidecar(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+
+    sidecar_dir = sidecar.sidecar_path().parent
+    assert list(sidecar_dir.glob("*.bak")) == []
+
+
+def test_unwiring_antigravity_removes_only_this_installs_sidecar(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    project = repo(tmp_path)
+    wiring.wire(project, runtimes=(ANTIGRAVITY,))
+    assert sidecar.sidecar_path().exists()
+
+    wiring.unwire(project, runtimes=(ANTIGRAVITY,))
+    assert not sidecar.sidecar_path().exists()
+
+    # Another checkout's sidecar is not touched by unwire.
+    other = sidecar.sidecar_path()
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(
+        json.dumps(
+            {
+                "command": "python3",
+                "args": ["/other/checkout/bridge/sidecar.py"],
+                "restart_policy": "always",
+            }
+        ),
+        encoding="utf-8",
+    )
+    wiring.unwire(project, runtimes=(ANTIGRAVITY,))
+    assert other.exists()
+
+
+def test_unwiring_claude_only_project_leaves_antigravity_sidecar_alone(tmp_path: Path) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    ag_dir = tmp_path / "ag"
+    cl_dir = tmp_path / "cl"
+    ag_dir.mkdir()
+    cl_dir.mkdir()
+    ag_project = repo(ag_dir)
+    cl_project = repo(cl_dir)
+    wiring.wire(ag_project, runtimes=(ANTIGRAVITY,))
+    wiring.wire(cl_project, runtimes=(CLAUDE,))
+    assert sidecar.sidecar_path().exists()
+
+    wiring.unwire(cl_project)
+
+    assert sidecar.sidecar_path().exists()
+
+
+def two_antigravity_projects(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """Both wired, both in the configuration this machine reads."""
+    made = []
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        made.append(repo(tmp_path / name))
+    (tmp_path / "halyard.yaml").write_text(
+        "projects:\n" + "".join(f"  p{i}:\n    path: {path}\n" for i, path in enumerate(made))
+    )
+    monkeypatch.chdir(tmp_path)
+    for path in made:
+        wiring.wire(path, runtimes=(ANTIGRAVITY,))
+    return made[0], made[1]
+
+
+def test_unwiring_one_project_keeps_the_sidecar_another_still_uses(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """There is one for the machine. Taken off with the first project unwired,
+    it stopped the messages of every other."""
+    from halyard.agents.antigravity import sidecar
+
+    one, two = two_antigravity_projects(tmp_path, monkeypatch)
+
+    wiring.unwire(one)
+    kept = sidecar.sidecar_path().exists()
+    said = capsys.readouterr().out
+    wiring.unwire(two)
+
+    assert kept
+    assert "sidecar kept, still used by p1" in said
+    assert "halyard" not in antigravity_hooks(one), "its own hooks still go"
+    assert not sidecar.sidecar_path().exists(), "the last one out takes it"
+
+
+def test_a_configuration_that_cannot_be_read_keeps_the_sidecar(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    one, _ = two_antigravity_projects(tmp_path, monkeypatch)
+    (tmp_path / "halyard.yaml").write_text("projects: [not, a, mapping]\n")
+
+    wiring.unwire(one, runtimes=(ANTIGRAVITY,))
+
+    assert sidecar.sidecar_path().exists()
+    assert "could not be checked" in capsys.readouterr().out
 
 
 # --- which runtimes a project actually gets ----------------------------------
@@ -851,3 +1023,16 @@ def test_a_shell_only_matcher_from_before_is_corrected(tmp_path: Path) -> None:
 
     gated = "Bash|AskUserQuestion|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|mcp__.*"
     assert read(project)["hooks"]["PreToolUse"][0]["matcher"] == gated
+
+
+def test_claude_code_is_wired_to_ask_about_what_auto_mode_refuses(tmp_path: Path) -> None:
+    project = repo(tmp_path)
+
+    wiring.wire(project, runtimes=(registry.get("claude-code"),))
+
+    written = json.loads((project / ".claude" / "settings.local.json").read_text())["hooks"]
+    [group] = written["PermissionDenied"]
+    assert group["matcher"] == written["PreToolUse"][0]["matcher"], "whatever the gate covers"
+    [hook] = group["hooks"]
+    assert hook["command"] == str(wiring.BRIDGE_DIR / "denied.py")
+    assert hook["timeout"] == 600, "as long as the gate waits"

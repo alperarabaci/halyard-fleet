@@ -22,9 +22,9 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from halyard import __version__
+from halyard import __version__, unattended
 from halyard.agents import registry as runtimes
 from halyard.channels.stub import StubChannel
 from halyard.channels.telegram import TelegramApi, TelegramChannel
@@ -46,7 +46,7 @@ from halyard.core.events import RiskLevel, Role
 from halyard.core.gate import Gate
 from halyard.core.left_questions import LeftQuestions
 from halyard.core.policy import Policy
-from halyard.core.questions import Choice, QuestionRequest, QuestionStore
+from halyard.core.questions import Asked, Choice, QuestionRequest, QuestionStore
 from halyard.core.redaction import Redactor
 from halyard.core.registry import SessionRegistry
 from halyard.core.seats import configured
@@ -139,6 +139,12 @@ class ApprovalRequestBody(BaseModel):
     #: Whether the chat this came from approves its own calls — the bridge's
     #: reading of it. See `ApprovalService` and `HALYARD_OVERRIDE_AGENT_APPROVALS`.
     agent_approves: bool = False
+    #: The chat's own reviewer has just refused this call, and the bridge asks
+    #: whether a person allows it anyway. Always a card. A yes lets the same
+    #: call through once, told by `call_digest`: a digest of the whole call,
+    #: so a retry that differs in anything that matters is not the one allowed.
+    refused_by_agent: bool = False
+    call_digest: str | None = None
 
 
 class AnsweredBody(BaseModel):
@@ -187,19 +193,36 @@ class QuestionOptionBody(BaseModel):
     description: str | None = None
 
 
+class QuestionItemBody(BaseModel):
+    """One question of several asked in one `AskUserQuestion` call."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str
+    options: list[QuestionOptionBody]
+    header: str | None = None
+    multi_select: bool = False
+
+
 class QuestionRequestBody(BaseModel):
     """What the bridge posts when it sees an `AskUserQuestion`.
 
-    A single question and its options — the MVP handles one at a time, and the
-    bridge sends the rest back to the terminal rather than folding them together.
+    One question in `question` and `options`, or several in `questions`, which
+    are asked one after another and answered together in `answers`. The bridge
+    sends a lone question the first way, so a control plane from before
+    `questions` still answers it.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     session_id: str
-    question: str
-    options: list[QuestionOptionBody]
+    question: str = ""
+    options: list[QuestionOptionBody] = []
+    questions: list[QuestionItemBody] = []
     header: str | None = None
+    #: Several options may be picked. A control plane from before it ignores
+    #: it and offers the question as single-choice.
+    multi_select: bool = False
     agent_id: str = runtimes.DEFAULT
     tool_use_id: str | None = None
     cwd: str | None = None
@@ -215,9 +238,13 @@ class QuestionResponse(BaseModel):
     failed. The bridge reads that as "say nothing", and the terminal picker —
     which never went away — takes the choice. The opposite of the approval
     response, whose silence would be dangerous; here silence is the safe fallback.
+
+    `answers` is the reply to `questions`: every answer keyed by its question's
+    text, or null when any one of them was left unanswered.
     """
 
     answer: str | None = None
+    answers: dict[str, str] | None = None
 
 
 class MessageBody(BaseModel):
@@ -226,12 +253,26 @@ class MessageBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     session_id: str
-    text: str
+    #: Left out only for a turn that `stopped` without a reply.
+    text: str = ""
+    #: Why the turn ended, in its runtime's word, when it ended without a reply
+    #: — and what its runtime said went wrong, if anything.
+    stopped: str = ""
+    error: str = ""
+    #: The turn ended with work of its own still running in the background,
+    #: and goes on when that is done.
+    still_working: bool = False
     agent_id: str = runtimes.DEFAULT
     cwd: str | None = None
     project_dir: str | None = None
     role: Role | None = None
     session_name: str | None = None
+
+    @model_validator(mode="after")
+    def _says_something(self) -> MessageBody:
+        if "text" not in self.model_fields_set and not self.stopped:
+            raise ValueError("a message needs its text, or why the turn stopped without one")
+        return self
 
 
 class CompactionBody(BaseModel):
@@ -279,27 +320,56 @@ class OwnResponse(BaseModel):
     marked: bool
 
 
-class InjectBody(BaseModel):
-    """What the `PreInvocation` hook asks: is anything owed to this session?"""
+class OutboxTakeBody(BaseModel):
+    """A runtime-managed helper polling for one pending human-initiated message."""
 
     model_config = ConfigDict(extra="ignore")
 
+    agent_id: str
+    wait_seconds: float = 20.0
+
+
+class OutboxTakeResponse(BaseModel):
+    """One pending message to deliver, or empty when nothing arrived in time."""
+
+    delivery_id: str | None = None
+    session_id: str | None = None
+    text: str | None = None
+    #: The model chosen from the phone; None keeps the conversation's own.
+    model: str | None = None
+
+
+class OutboxDoneBody(BaseModel):
+    """The single-attempt delivery outcome reported by a runtime helper."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
+    delivery_id: str
+    ok: bool
+    error: str | None = None
+
+
+class OutboxDoneResponse(BaseModel):
+    acknowledged: bool
+
+
+class TurnStepBody(BaseModel):
+    """A turn about to call its model, from a runtime that can only be stopped
+    there."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
     session_id: str
-    #: Whichever runtime asked. Only one queues anything, and the bridge always
-    #: says which it is — a name written here would be this module knowing about
-    #: a runtime, which is what `RuntimeSpec` exists to prevent.
-    agent_id: str = runtimes.DEFAULT
+    #: The turn's first call.
+    first: bool = False
+    #: A subagent's call, in the conversation it works for.
+    subagent: bool = False
 
 
-class InjectResponse(BaseModel):
-    """Antigravity's own shape, passed through by the bridge untouched.
-
-    `injectSteps` with `{"userMessage": ...}` is the only way a message enters
-    a conversation as a turn the person typed. `agentapi send-message` can file
-    a `SYSTEM_MESSAGE` and nothing else.
-    """
-
-    injectSteps: list[dict] = Field(default_factory=list)  # noqa: N815 — their spelling
+class TurnStepResponse(BaseModel):
+    stop: bool = False
 
 
 class HealthResponse(BaseModel):
@@ -307,11 +377,17 @@ class HealthResponse(BaseModel):
     channel: str
     project: str
     open_approvals: int
+    #: What stopping it now would cut short, a line for each — a workflow run
+    #: that is going, a command, a turn. `halyard service restart` asks first.
+    working: list[str] = Field(default_factory=list)
     #: False when this control plane cannot send messages into a session —
     #: it has no claude CLI, which is what a container looks like.
     can_send_messages: bool = False
     #: Which runtime each seat is, so a Codex seat is visible from outside.
     seats: dict[str, str] = Field(default_factory=dict)
+    #: Live helper connection state for runtimes that deliver through the
+    #: local outbox, keyed by runtime name.
+    outbox_connected: dict[str, bool] = Field(default_factory=dict)
     #: True while approvals are not being relayed — Halyard has stepped aside
     #: and Claude Code is deciding on its own. Visible from outside for the same
     #: reason as the field below.
@@ -663,8 +739,15 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
                     kind=last_said.HALYARD,
                 )
         # The same for a setting that was ignored: the person who can fix it
-        # is on the phone, not reading this machine's log.
-        for sentence in settings.ignored:
+        # is on the phone, not reading this machine's log. And for anything
+        # the configuration asks Halyard to put, by itself, to a runtime that
+        # refuses it — see `halyard.unattended`.
+        from halyard import upkeep
+
+        refused = unattended.refusals(settings, configured_projects().values(), upkeep.load_all())
+        for sentence in refused:
+            logger.warning("Refused: %s", sentence)
+        for sentence in [*settings.ignored, *refused]:
             with contextlib.suppress(Exception):
                 await resolved_channel.send_message(
                     "halyard",
@@ -699,6 +782,11 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             # told to fall back to the terminal rather than waiting out its
             # timeout. The fail-open twin of the denial above.
             await question_store.shutdown()
+            # Unblock any helper long-polling an outbox or pending delivery.
+            for runtime_runner in by_runtime.values():
+                stop_runner = getattr(runtime_runner, "shutdown", None)
+                if callable(stop_runner):
+                    stop_runner()
             try:
                 await audit.record(
                     AuditRecord(
@@ -731,7 +819,7 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
     app.state.runner = runner
     # Every runtime, by name. `runner` above is the Claude Code one, kept for
     # callers with a single question in mind; anything that has to reach a
-    # particular runtime — `/v1/inject` does — needs the whole set.
+    # particular runtime needs the whole set.
     app.state.runners = by_runtime
 
     @app.middleware("http")
@@ -800,6 +888,8 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             permission_mode=body.permission_mode,
             hook_event=body.hook_event,
             agent_approves=body.agent_approves,
+            refused_by_agent=body.refused_by_agent,
+            call_digest=body.call_digest,
         )
         return ApprovalResponse(
             decision=outcome.decision,
@@ -827,6 +917,31 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         bridge's HTTP timeout. Unlike `/v1/approvals`, an empty answer is safe:
         it sends the choice back to the terminal picker rather than deciding it.
         """
+        if body.questions:
+            answers = await questions.ask_several(
+                session_id=body.session_id,
+                agent_id=body.agent_id,
+                questions=[
+                    Asked(
+                        question=item.question,
+                        options=[
+                            Choice(label=o.label, description=o.description) for o in item.options
+                        ],
+                        header=item.header,
+                        multi_select=item.multi_select,
+                    )
+                    for item in body.questions
+                ],
+                tool_use_id=body.tool_use_id,
+                cwd=body.cwd,
+                project_dir=body.project_dir,
+                role=body.role,
+                session_name=body.session_name,
+            )
+            return QuestionResponse(answers=answers)
+        if not body.question:
+            # Neither shape: nothing to put in front of anybody, so the desk keeps it.
+            return QuestionResponse(answer=None)
         outcome = await questions.ask(
             session_id=body.session_id,
             agent_id=body.agent_id,
@@ -838,6 +953,7 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             project_dir=body.project_dir,
             role=body.role,
             session_name=body.session_name,
+            multi_select=body.multi_select,
         )
         return QuestionResponse(answer=outcome.answer)
 
@@ -900,10 +1016,18 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             role=body.role,
             session_name=body.session_name,
         )
+        # A runtime stopped at its next step ends the turn later than `/stop` was
+        # answered, and its runner is told here that it did.
+        ended = getattr(by_runtime.get(body.agent_id), "turn_ended", None)
+        asked = callable(ended) and ended(body.session_id, still_working=body.still_working)
         delivered = await relay.relay(
             session_id=body.session_id,
             agent_id=body.agent_id,
             text=body.text,
+            stopped=body.stopped,
+            asked=asked,
+            error=body.error,
+            still_working=body.still_working,
             cwd=body.cwd,
             project_dir=body.project_dir,
             role=body.role,
@@ -923,33 +1047,65 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         registry.mark_own(body.session_id, body.label)
         return OwnResponse(marked=True)
 
-    @app.post("/v1/inject", response_model=InjectResponse)
-    async def inject(body: InjectBody) -> InjectResponse:
-        """Hand over whatever a session is owed, once.
+    @app.post("/v1/outbox/take", response_model=OutboxTakeResponse)
+    async def outbox_take(body: OutboxTakeBody) -> OutboxTakeResponse:
+        """Long-poll for one pending human-initiated message for `agent_id`.
 
-        Answers immediately. A model call is blocked behind this, and every
-        invocation in every Antigravity session pays the round trip — so it
-        does no work beyond emptying a list.
-
-        Only a runtime that has somewhere to put messages is asked. The other
-        two deliver a real user turn directly and never queue anything, so a
-        request naming one of them is answered with nothing rather than with
-        an error: a hook that gets an error is a hook that logs a failure on
-        every turn for a runtime that was never involved.
+        Runtime-agnostic: delegates to whichever runner implements
+        `take_outbox`, and refreshes that runner's helper liveness on each poll.
         """
-        runner = by_runtime.get(body.agent_id)
-        waiting = runner.take_pending(body.session_id) if hasattr(runner, "take_pending") else []
-        return InjectResponse(injectSteps=[{"userMessage": text} for text in waiting])
+        target = by_runtime.get(body.agent_id)
+        take = getattr(target, "take_outbox", None)
+        if not callable(take):
+            return OutboxTakeResponse()
+        wait = max(0.0, min(float(body.wait_seconds), 25.0))
+        item = await take(wait_seconds=wait)
+        if item is None:
+            return OutboxTakeResponse()
+        return OutboxTakeResponse(
+            delivery_id=item.delivery_id,
+            session_id=item.session_id,
+            text=item.text,
+            model=item.model,
+        )
+
+    @app.post("/v1/outbox/done", response_model=OutboxDoneResponse)
+    async def outbox_done(body: OutboxDoneBody) -> OutboxDoneResponse:
+        """Complete a pending outbox delivery with the helper's outcome."""
+        target = by_runtime.get(body.agent_id)
+        finish = getattr(target, "finish_outbox", None)
+        if not callable(finish):
+            return OutboxDoneResponse(acknowledged=False)
+        acknowledged = finish(body.delivery_id, ok=body.ok, error=body.error)
+        return OutboxDoneResponse(acknowledged=bool(acknowledged))
+
+    @app.post("/v1/turns/step", response_model=TurnStepResponse)
+    async def turn_step(body: TurnStepBody) -> TurnStepResponse:
+        """Whether somebody asked for this turn to stop. Answers at once: the
+        runtime calls its model when this returns."""
+        step = getattr(by_runtime.get(body.agent_id), "step", None)
+        if not callable(step):
+            return TurnStepResponse()
+        return TurnStepResponse(
+            stop=step(body.session_id, first=body.first, subagent=body.subagent)
+        )
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
+        working = getattr(resolved_channel, "working", None)
         return HealthResponse(
+            working=await working() if callable(working) else [],
             channel=resolved_channel.name,
             project=settings.project_name,
             open_approvals=len(await store.list_open()),
             paused=gate.paused,
             can_send_messages=runner.available,
             seats={seat.label: seat.runtime for seat in configured_seats},
+            outbox_connected={
+                name: bool(check())
+                for name, runtime_runner in by_runtime.items()
+                if callable(check := getattr(runtime_runner, "outbox_connected", None))
+            },
             decides_without_a_human=settings.channel.decides_without_a_human,
         )
 

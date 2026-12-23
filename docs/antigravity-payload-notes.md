@@ -1,5 +1,25 @@
 # Antigravity hook behaviour
 
+> **Where things stand (December 2026).** Halyard wires Antigravity for its
+> replies (`Stop` in `.agents/hooks.json`) and for ending a turn `/stop` was
+> pressed for (`PreInvocation`, which injects nothing into a turn that goes on),
+> and installs an official Antigravity
+> sidecar definition (`~/.gemini/config/sidecars/halyard/sidecar.json`) for
+> operator-initiated message delivery via a local outbox and
+> `agentapi send-message --as-user`. It puts no gate in front of Antigravity's
+> tool calls (`Hooks.gate = False`) — a command leaving the sandbox was asked
+> again in the app however the hook answered — and it still refuses every
+> unattended turn (`refuses_unattended`).
+>
+> The older process-table delivery (`--csrf_token` off `ps`/`lsof`) and
+> message injection through `PreInvocation` remain removed: Antigravity 2.38.0 passes its host
+> bridge token on stdin (`--read_host_bridge_token_from_stdin`), and
+> `agentapi send-message --as-user` is restricted to Antigravity's own
+> sidecars. What is below about the gate, the old `agentapi` delivery and
+> `PreInvocation` is the historical record; the sections on `Stop`, the
+> transcript, and the sidecar findings below describe what the current adapter
+> is built on.
+
 What was found before writing any adapter, and how each part was established.
 Two sources, kept apart on purpose:
 
@@ -453,8 +473,137 @@ Nothing found so far provides one.
 6. **What is the default hook timeout?** The ordering `approval < bridge < hook`
    is enforced at startup and has to hold here too.
 
+## Official sidecar delivery and `Stop` hardening (Antigravity 2.38.0)
+
+### `agentapi send-message --as-user` CLI surface — measured
+
+Measured directly against
+`/Applications/Antigravity.app/Contents/Resources/bin/language_server agentapi send-message`:
+
+```
+Usage: agentapi send-message [--title=<title>] [--as-user [--model=<flash_lite|flash|pro|model_id>]] <recipient_id> <content>
+```
+
+- Uses Go's `flag.FlagSet` (`-as-user`, `-model`, `-title`; `--title` is not
+  allowed with `--as-user`; omitting `--model` keeps the conversation's own
+  model).
+- Supports `--` as a standard flag terminator: `--` is consumed and every
+  argument after it is parsed strictly as positional (`<recipient_id>` then
+  `<content>`). Measured with `---`, `--bogus`, and `--as-user` after `--`:
+  none are misinterpreted as flags, so multi-line Markdown reports starting
+  with `---` or `- item` pass through verbatim without a shell.
+- Errors exit with status `1` and print JSON `{"response": {}, "error": "..."}`
+  on stdout (unknown flags also write Go usage text to stderr).
+- Outside a sidecar process, `--as-user` fails immediately with exit `1` and
+  `{"response": {}, "error": "--as-user can only be used by a sidecar, such as a scheduled automation"}`.
+
+### Sidecar configuration and consent boundary — documented
+
+Per `https://antigravity.google/docs/sidecars`:
+
+- Global sidecars are discovered at
+  `~/.gemini/config/sidecars/<id>/sidecar.json` with `command`, `args`,
+  `restart_policy`, `display_name`, and `description`.
+- Antigravity launches enabled sidecars itself and places `agentapi` on their
+  `PATH`.
+- Sidecars are disabled by default and must be explicitly enabled by the user
+  in `~/.gemini/config/config.json`:
+
+```json
+{
+  "sidecars": {
+    "halyard": {
+      "enabled": true
+    }
+  }
+}
+```
+
+Halyard never edits `~/.gemini/config/config.json`. `halyard wire` writes only
+`~/.gemini/config/sidecars/halyard/sidecar.json` (pointing `python3` at
+`bridge/sidecar.py`), and `halyard unwire` removes it only if it points at this
+checkout. The sidecar opens no listening port, reads no token or process table,
+long-polls `POST /v1/outbox/take`, invokes
+`agentapi send-message --as-user -- <conversation_id> <content>` **once** with
+no retries, and posts the outcome to `POST /v1/outbox/done`.
+
+### Live user-enabled sidecar check — run once after enabling
+
+Because enabling a sidecar requires editing `~/.gemini/config/config.json` and
+restarting Antigravity Desktop, run this one-shot check after enabling
+`"halyard"`:
+
+1. Run `halyard wire` and add `{"sidecars": {"halyard": {"enabled": true}}}` to
+   `~/.gemini/config/config.json`, then restart Antigravity.
+2. Run `halyard doctor` and confirm `Halyard sidecar is connected`.
+3. Send a short test message from Telegram to an open Desktop Antigravity
+   conversation and verify it appears as a user turn and its reply comes back
+   through `Stop`. If `agentapi send-message --as-user` rejects an existing
+   Desktop conversation, the exact error string is returned to Telegram and
+   recorded in `logs/halyard.log`.
+
+### `Stop` relay hardening — measured / documented
+
+- **`terminationReason` filter:** Antigravity's `Stop` payload carries
+  `terminationReason` (`"NO_TOOL_CALL"` for a normal completed turn;
+  `"USER_CANCELED"`, `"ERROR"`, `"MAX_INVOCATIONS"`, etc. otherwise). When
+  present and not `"NO_TOOL_CALL"`, `bridge/relay.py` never reads
+  `transcript.jsonl`, which would replay the previous turn's
+  `PLANNER_RESPONSE`. It logs the reason, and the chat is told that the turn
+  stopped without a reply and why, with the start of `error` masked as every
+  message is. Only `"USER_CANCELED"` says nothing.
+- **`fullyIdle: false` is a stop, not the end:** documented as background work
+  still running. Correlated over 278 relayed replies of two conversations
+  (2026-12-23): Antigravity stops with `"NO_TOOL_CALL"` to wait for a command it
+  left running, writes a short note, and a `SYSTEM_MESSAGE` wakes it when the
+  command ends — 221 of the 278 were such notes. They are relayed without a sound
+  rather than dropped: a server left running in the background keeps
+  `fullyIdle` false for good, and the real answer would be dropped with them.
+  The values themselves were not logged then; Halyard's log now says *stopped
+  with work still running* for each.
+- **No reply was relayed twice** in those 278, and none was read before it was
+  written, so the relay neither remembers what it sent nor waits for the file.
+  `step_index` would not do as a key: it is used again after a turn is undone.
+- **Subagents:** `rootConversationId` (Antigravity 2.38.0 and later) is the
+  conversation a subagent works for, and equals `conversationId` otherwise. A
+  stop where they differ is not relayed.
+- **`transcript_full.jsonl` fallback:** When the last completed
+  `PLANNER_RESPONSE` in `transcript.jsonl` lists `"content"` in
+  `truncated_fields`, `bridge/_settings.py` reads the matching `step_index`
+  from the sibling `transcript_full.jsonl` file and falls back to the
+  truncated `content` only if `transcript_full.jsonl` is absent or unreadable.
+- **Fail-open visibility:** `bridge/relay.py` always exits `0` with empty
+  stdout, and records a one-line, content-free summary in the weekly bridge log
+  if posting to the control plane or parsing fails.
+
+### Stopping a turn and choosing its model — documented, and partly measured
+
+From the public docs (`/docs/hooks`, `/docs/models`, read 2026-12-23) and
+`agentapi --help` of Antigravity 2.43.0. What only a live turn can show is marked.
+
+- **No command ends a turn.** `agentapi` has `get-conversation-metadata`,
+  `new-conversation` and `send-message`. A `PreInvocation` hook does:
+  `{"injectSteps": [{"errorMessage": {"userMessage": "…"}}],
+  "terminationBehavior": "terminate"}` is the documented way to end a turn before
+  the model is called, and `errorMessage` is shown without reaching the model. An
+  unknown key at the top makes the whole answer count for nothing.
+- **It fails open.** A crash, a timeout, a non-zero exit or unreadable output is
+  logged and the turn goes on.
+- **`Stop` then says `"TERMINAL_CUSTOM_HOOK"`.** Measured 2026-12-23: `/stop` was
+  pressed in the middle of a step, the turn ended before the next one, 17 seconds
+  later, and `Stop` came with that reason. *To be seen live:* whether commands left
+  running die with the turn, and whether waking from one begins at `invocationNum` 0.
+- **The level is part of the model's name:** `gemini-4-neon-high`. `xhigh` is
+  documented for Neon, Helium and Hydrogen only. A choice of model persists within
+  a conversation. Measured 2026-12-23: a conversation on `gemini-4-neon-xhigh`, sent
+  a message with `--model=gemini-4-neon-low`, answered it on that model. *To be seen
+  live:* whether that choice persists too, or shows in the app's selector.
+- **A model that is not available** runs on the flash tier, says
+  `new-conversation --help`. `send-message --help` does not say. *To be seen live.*
+- **Every finished `PLANNER_RESPONSE` in `transcript.jsonl` names its `model`**,
+  spelled as `--model` takes it.
+
 ## What not to do yet
 
-Do not wire an Antigravity project. Until question 1 is answered, the wrapper
-that makes every failure a refusal may be making them approvals, and that is the
-one property this project exists to provide.
+Do not wire a `PreToolUse` gate for Antigravity. `Hooks.gate = False` stays off
+until sandbox-bypass approvals can be answered without prompting twice.
