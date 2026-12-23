@@ -220,6 +220,18 @@ async def test_health_admits_when_no_human_is_being_asked(allowing) -> None:
     assert body["decides_without_a_human"] is True
 
 
+async def test_health_says_what_a_restart_would_cut_short(allowing) -> None:
+    client, app = allowing
+    assert (await client.get("/health")).json()["working"] == []
+
+    async def working() -> list[str]:
+        return ["a turn in nav"]
+
+    app.state.channel.working = working
+
+    assert (await client.get("/health")).json()["working"] == ["a turn in nav"]
+
+
 async def test_shutdown_leaves_nothing_open(allowing, tmp_path: Path) -> None:
     client, app = allowing
     await client.post("/v1/approvals", json=BODY)
@@ -239,6 +251,27 @@ async def test_a_relayed_message_is_accepted(allowing) -> None:
 
     assert response.status_code == 200
     assert response.json() == {"delivered": True}
+
+
+async def test_a_turn_that_stopped_without_a_reply_needs_no_text(allowing) -> None:
+    client, app = allowing
+    told: list[tuple[str, str]] = []
+
+    async def send_message(session_id, text, role=None, *, kind="agent", **_) -> str:
+        told.append((kind, text))
+        return "1"
+
+    app.state.channel.send_message = send_message
+    body = {"session_id": "s", "agent_id": "antigravity", "session_name": "nav"}
+
+    answer = await client.post(
+        "/v1/messages", json={**body, "stopped": "ERROR", "error": "503 overloaded"}
+    )
+
+    assert answer.json() == {"delivered": True}
+    [(kind, said)] = told
+    assert kind == "halyard"
+    assert "stopped without a reply: error." in said and "503 overloaded" in said
 
 
 async def test_a_relayed_message_is_masked_before_it_leaves(allowing, tmp_path: Path) -> None:
@@ -629,11 +662,17 @@ async def test_outbox_endpoints_deliver_and_report_health_liveness(allowing) -> 
         "/v1/outbox/take", json={"agent_id": "antigravity", "wait_seconds": 0}
     )
     assert empty.status_code == 200
-    assert empty.json() == {"delivery_id": None, "session_id": None, "text": None}
+    assert empty.json() == {
+        "delivery_id": None,
+        "session_id": None,
+        "text": None,
+        "model": None,
+    }
 
     after = (await client.get("/health")).json()
     assert after["outbox_connected"]["antigravity"] is True
 
+    runner.set_model("conv-1", "flash")
     send_task = asyncio.create_task(runner.send("conv-1", "please check tests"))
     await asyncio.sleep(0.02)
 
@@ -644,6 +683,7 @@ async def test_outbox_endpoints_deliver_and_report_health_liveness(allowing) -> 
     payload = taken.json()
     assert payload["session_id"] == "conv-1"
     assert payload["text"] == "please check tests"
+    assert payload["model"] == "flash"
     assert payload["delivery_id"]
 
     done = await client.post(
@@ -667,6 +707,53 @@ async def test_outbox_endpoints_ignore_runtimes_without_an_outbox(allowing) -> N
     )
 
     assert taken.status_code == 200
-    assert taken.json() == {"delivery_id": None, "session_id": None, "text": None}
+    assert taken.json() == {
+        "delivery_id": None,
+        "session_id": None,
+        "text": None,
+        "model": None,
+    }
     assert done.status_code == 200
     assert done.json() == {"acknowledged": False}
+
+
+# --- a turn stopped at its next step ------------------------------------------
+
+
+async def test_a_stop_is_answered_at_the_turns_next_step_and_said_when_it_ends(allowing) -> None:
+    """The whole way round: the hook tells of a step, `/stop` asks, the next step
+    ends the turn, and the chat hears that it has stopped — not that it stopped
+    without a reply, which is what any other end like it is."""
+    client, app = allowing
+    told: list[str] = []
+
+    async def send_message(session_id, text, role=None, **_) -> str:
+        told.append(text)
+        return "1"
+
+    app.state.channel.send_message = send_message
+    runner = app.state.runners["antigravity"]
+    step = {"agent_id": "antigravity", "session_id": "conv-1"}
+
+    assert (await client.post("/v1/turns/step", json={**step, "first": True})).json() == {
+        "stop": False
+    }
+    assert runner.stop("conv-1") is True
+    assert (await client.post("/v1/turns/step", json=step)).json() == {"stop": True}
+    await client.post(
+        "/v1/messages",
+        json={**step, "stopped": "TERMINAL_CUSTOM_HOOK", "session_name": "nav"},
+    )
+
+    assert told == ["⏹ The turn in <b>nav</b> has stopped."]
+    assert runner.stop("conv-1") is False
+
+
+async def test_a_step_of_a_runtime_that_is_stopped_at_once_is_answered_no(allowing) -> None:
+    client, _ = allowing
+
+    answered = await client.post(
+        "/v1/turns/step", json={"agent_id": "claude-code", "session_id": "s-1"}
+    )
+
+    assert (answered.status_code, answered.json()) == (200, {"stop": False})

@@ -77,17 +77,27 @@ def deliver_message(
     session_id: str,
     text: str,
     *,
+    model: str | None = None,
     timeout: float = DEFAULT_DELIVERY_TIMEOUT_SECONDS,
     binary: str = "agentapi",
 ) -> tuple[bool, str | None]:
     """Deliver one message via `agentapi send-message --as-user`, once.
 
-    No shell is used, and `--` terminates flag parsing so multi-line Markdown
+    `model` is the one chosen on the phone; without it the conversation's own
+    answers. No shell is used, and `--` terminates flag parsing so multi-line Markdown
     beginning with `-` or `--` is always passed verbatim as `<content>`.
     """
     try:
         result = subprocess.run(
-            [binary, "send-message", "--as-user", "--", session_id, text],
+            [
+                binary,
+                "send-message",
+                "--as-user",
+                *([f"--model={model}"] if model else []),
+                "--",
+                session_id,
+                text,
+            ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -170,9 +180,11 @@ def poll_once(
     ):
         return False
 
+    model = taken.get("model")
     ok, error = deliver_message(
         session_id,
         text,
+        model=model if isinstance(model, str) else None,
         timeout=delivery_timeout,
         binary=binary,
     )

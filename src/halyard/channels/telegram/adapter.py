@@ -279,6 +279,11 @@ RUN_OVER = "⏹ <i>That run is over.</i>"
 #: ends within a poll, its inspections when their turns are cancelled. Past this
 #: the run goes on, and a step after it finds the command still going.
 CALLED_BACK_WITHIN_SECONDS = 30.0
+
+#: How long stopping waits for what this process was running to end. launchd
+#: kills a service twenty seconds after asking it to stop, and the requests it
+#: holds are given the first five — see `STOPPING_SECONDS` in `__main__`.
+ENDED_WITHIN_SECONDS = 10.0
 #: What a run's card the last process left open says, closed as this one starts,
 #: when the run itself is kept: it goes on, and `/workflow` gives it a card again.
 RUN_KEPT = "⏹ <i>Closed — Halyard restarted. The run is kept: /workflow shows it.</i>"
@@ -1151,6 +1156,9 @@ class TelegramChannel:
         self._menu_kind = menu if menu in MENUS else "full"
         self._quiet_status = quiet_status
         self._sending: set[asyncio.Task] = set()
+        #: The ones of those putting a message into an agent's session, which
+        #: stopping leaves alone — see `_end_what_is_running`.
+        self._delivering: set[asyncio.Task] = set()
         #: Each run's step line, by the run's card key — one at a time, the
         #: step it is on. See `StepStatus`.
         self._statuses: dict[str, StepStatus] = {}
@@ -1289,6 +1297,35 @@ class TelegramChannel:
             if project in places
         ]
 
+    async def working(self) -> list[str]:
+        """What stopping this process now would cut short, a line for each:
+        the workflow runs that are going, what it is running itself, and the
+        turns it started in an agent's session. Empty when it is idle.
+
+        A run waiting for a reply counts: one given while nothing serves is
+        never heard, and the run waits for it for good. One stopped for a
+        person does not — it is kept, and waits the same either way.
+        """
+        found = []
+        for project, _, run in await asyncio.to_thread(self._runs_left):
+            if run.stopped:
+                continue
+            flow = project.workflows.flows.get(run.workflow) or ()
+            step = f", {flow[run.step]}" if run.step < len(flow) else ""
+            where = (
+                f"waiting for {run.waiting_for}"
+                if run.waiting
+                else f"on its way to {run.sending_to or 'the next agent'}"
+            )
+            found.append(f"workflow {run.workflow} in {project.name}{step}: {where}")
+        found += sorted({task.get_name() for task in self._sending if not task.done()})
+        found += sorted({f"inspection {running.name}" for running in self._inspecting.values()})
+        for seat in self._seats:
+            session, runner = self._sent_to.get(seat.label), self._runner_for(seat)
+            if session and runner is not None and runner.busy(session):
+                found.append(f"a turn in {seat.label}")
+        return found
+
     async def _after_restart(
         self, left: list[Kept], runs: list[tuple[Project, str, flowing.Run]]
     ) -> None:
@@ -1330,7 +1367,29 @@ class TelegramChannel:
             )
             await self._desk.close_left_over(left, saying=saying)
 
+    async def _end_what_is_running(self) -> None:
+        """End the commands and inspections this process is running, with it.
+
+        Each is a process group of its own, so it outlives this one unless it
+        is ended. Measured: an inspection a restart left behind went on as a
+        session nobody knew — sixteen approval cards in the default chat, then
+        its answer there, and the transition it was for never sent.
+
+        A turn in an agent's own session is left: it is the agent's work, and
+        its reply arrives by the hook whichever process is up by then.
+        """
+        going = {task for task in self._sending - self._delivering if not task.done()}
+        # Waited for as well: whoever runs these lets go of them at once.
+        under = {underway.task for underway in self._underway.values()}
+        under |= {running.turn for running in self._inspecting.values()}
+        for task in going:
+            task.cancel()
+        if waited := going | under:
+            _, left = await asyncio.wait(waited, timeout=ENDED_WITHIN_SECONDS)
+            logger.info("Stopping ended %d of %d running", len(waited) - len(left), len(waited))
+
     async def stop(self) -> None:
+        await self._end_what_is_running()
         for status in self._statuses.values():
             status.stop()
         self._statuses.clear()
@@ -1643,6 +1702,7 @@ class TelegramChannel:
         session_name: str | None = None,
         project: str | None = None,
         kind: str = last_said.AGENT,
+        quiet: bool = False,
     ) -> str:
         """Send an agent's own words, split across messages if they are long.
 
@@ -1655,6 +1715,9 @@ class TelegramChannel:
         it. Markup of Halyard's own, and nobody's reply: not kept to hand on,
         and no answer to a run waiting on the agent. A compaction notice taken
         for the driver's reply was handed on as its report and judged.
+
+        `quiet`, for words given while the agent's work goes on, arrives as
+        status does: without a sound, unless `TELEGRAM_QUIET_STATUS` is off.
         """
         chat_id, thread_id = self._route(role, session_name, agent_id, session_id, project)
         speaking = for_session(self._seats, agent_id, session_name, session_id)
@@ -1706,7 +1769,12 @@ class TelegramChannel:
                     card = await self._desk.open(chat_id, said, keyboard, thread=thread_id)
                     message = {"message_id": card.message_id} if card is not None else message
                     continue
-                message = await self._api.send_message(chat_id, said, message_thread_id=thread_id)
+                message = await self._api.send_message(
+                    chat_id,
+                    said,
+                    message_thread_id=thread_id,
+                    **({"silent": True} if quiet and self._quiet_status else {}),
+                )
         finally:
             # A workflow waiting on this seat takes its next step — off this
             # path, which is relaying a reply: the step ahead may run commands
@@ -2187,7 +2255,7 @@ class TelegramChannel:
                 await landing.missed(f"no agent is called {label}")
             return
 
-        if await self._refused_by(seat, landing, chat_id, thread_id, shown=text):
+        if await self._refused_by(seat, landing, chat_id, thread_id):
             return
         destination, destination_thread = parse_destination(seat.chat) or (chat_id, thread_id)
         # Said in both places on purpose. The person sending it is not looking
@@ -2751,7 +2819,8 @@ class TelegramChannel:
         # Detached, because this can run for the better part of an hour and the
         # poller has approval cards to keep delivering while it does.
         task = asyncio.create_task(
-            self._carry_out(found.name, found.path, name, order, chat_id, thread_id)
+            self._carry_out(found.name, found.path, name, order, chat_id, thread_id),
+            name=f"command {name} in {found.name}",
         )
         self._sending.add(task)
         task.add_done_callback(self._sending.discard)
@@ -4020,7 +4089,8 @@ class TelegramChannel:
         Claude Code and Codex: only a turn Halyard started. One typed at the
         desk, or queued into a Codex thread open in its app, runs there and is
         stopped there. opencode: whatever turn its session has going, which
-        opencode itself knows. A runtime this cannot stop says so rather than
+        opencode itself knows. Antigravity: whatever turn its conversation has
+        going, at its next step. A runtime this cannot stop says so rather than
         pretending.
 
         A command stopped in a transition is a command that did not run, so the
@@ -4034,7 +4104,10 @@ class TelegramChannel:
             stopped = stopping(found.session_id, cwd=found.cwd)
             if inspect.isawaitable(stopped):
                 stopped = await stopped
-        if stopped and found is not None:
+        # Asked, not ended: what is going finishes first, and the chat is told
+        # when the turn has stopped.
+        later = bool(stopped) and getattr(found.runner, "stops_at_next_step", False)
+        if stopped and not later and found is not None:
             # Noted before anything else is awaited: a message waiting behind
             # the turn goes with it as the turn ends, and asks who stopped it.
             times, _ = self._stopped_in.get(found.session_id, (0, ""))
@@ -4055,14 +4128,21 @@ class TelegramChannel:
         parts = []
         if command:
             parts.append(f"<b>{html.escape(command)}</b> ended, with everything it started.")
-        if stopped and found is not None:
+        if later:
+            logger.info("The turn in %s is to stop at its next step: %s", found.session_id, actor)
+            parts.append(
+                "The agent's turn ends at its next step: a command or an answer already "
+                "going finishes first."
+            )
+        elif stopped and found is not None:
             closed = await self._close_cards_of(found.session_id, actor, "the turn")
             logger.info("The turn in %s was stopped by %s", found.session_id, actor)
             cards_said = (
                 f" {closed} open card{'s' if closed != 1 else ''} closed." if closed else ""
             )
             parts.append(f"The agent's turn: what it already did stays done.{cards_said}")
-        await self._say(f"⏹ <b>Stopped.</b> {' '.join(parts)}", chat_id, thread_id)
+        heading = "Stopping." if later and not command else "Stopped."
+        await self._say(f"⏹ <b>{heading}</b> {' '.join(parts)}", chat_id, thread_id)
         landing = self._step_turns.pop(found.session_id, None) if stopped and found else None
         if landing is not None:
             # A workflow's step was that turn's: stopped before its answer, the
@@ -5835,45 +5915,26 @@ class TelegramChannel:
         landing: _Landing | None,
         chat_id: str,
         thread_id: int | None,
-        *,
-        shown: str = "",
     ) -> bool:
-        """Whether this seat's runtime takes nothing from here, said if so.
+        """Whether this seat's runtime takes nothing from a workflow, said if so.
 
         A workflow's step is Halyard sending by itself, which a runtime that
         refuses unattended work is never given — the workflow is not loaded
         when every agent a step could go to is one, and this is for a step that
-        could have gone elsewhere. A runtime Halyard sends nothing to is said
-        rather than tried, so the person knows to paste it in themselves:
-        `shown`, a transition's text, is put here to copy from.
+        could have gone elsewhere.
         """
         from halyard.agents import registry
 
-        spec = registry.get(seat.runtime)
-        if spec is None:
-            return False
-        name = html.escape(seat.label)
-        if landing is not None and spec.refuses_unattended:
-            await self._say(
-                f"🚫 Nothing was sent to <b>{name}</b>: a workflow step sends on its own, "
-                f"and {html.escape(spec.refuses_unattended)}.",
-                chat_id,
-                thread_id,
-            )
-            await landing.missed(f"{seat.label} takes no work from a workflow")
-            return True
-        if not spec.takes_no_messages:
+        why = registry.refuses_unattended(seat.runtime)
+        if landing is None or not why:
             return False
         await self._say(
-            f"📋 Nothing was sent to <b>{name}</b>: {html.escape(spec.takes_no_messages)}."
-            + ("\n\nThe text, to paste in:" if shown else ""),
+            f"🚫 Nothing was sent to <b>{html.escape(seat.label)}</b>: a workflow step sends on "
+            f"its own, and {html.escape(why)}.",
             chat_id,
             thread_id,
         )
-        for chunk in cards.split_for_telegram(shown) if shown else []:
-            await self._say(html.escape(chunk), chat_id, thread_id)
-        if landing is not None:
-            await landing.missed(f"{seat.label} takes no messages from Halyard")
+        await landing.missed(f"{seat.label} takes no work from a workflow")
         return True
 
     async def _forward_to_session(
@@ -5984,11 +6045,13 @@ class TelegramChannel:
                 thread_id,
                 landing,
                 preserve_on_failure=preserve_on_failure,
-            )
+            ),
+            name=f"a message to {seat.label if seat is not None else 'a session'}",
         )
         # Held so the loop does not drop the only reference and cancel it.
-        self._sending.add(task)
-        task.add_done_callback(self._sending.discard)
+        for held in (self._sending, self._delivering):
+            held.add(task)
+            task.add_done_callback(held.discard)
 
     async def _session_for(self, chat_id: str) -> _SessionTarget | None:
         """Which runtime-owned session a chat belongs to.
@@ -6389,6 +6452,16 @@ class TelegramChannel:
         # this morning because it is missing from a list written months ago
         # would be worse than passing it through.
         offered = runner.options(session_id)
+        if what not in offered and what in runner.options():
+            # The runtime has the setting, and the model this session is on does
+            # not — or has not answered yet, so which one it is cannot be told.
+            await self._say(
+                f"No <b>{what}</b> to choose here: the model this session is on has none, or "
+                "is not known until it has answered once.",
+                chat_id,
+                thread_id,
+            )
+            return
         if what not in offered:
             # A runtime that does not have this setting at all. Left to fall
             # through, `/effort high` on an opencode seat answered "turns from
@@ -6407,7 +6480,8 @@ class TelegramChannel:
             )
             return
         allowed, enforced = offered.get(what, ((), False))
-        if value and enforced and value.lower() not in allowed:
+        cleared = value.lower() in ("default", "clear", "reset")
+        if value and not cleared and enforced and value.lower() not in allowed:
             await self._say(
                 f"{what.capitalize()} is one of: <code>{' '.join(allowed)}</code>",
                 chat_id,
@@ -6417,7 +6491,6 @@ class TelegramChannel:
 
         if value:
             setter = runner.set_model if what == "model" else runner.set_effort
-            cleared = value.lower() in ("default", "clear", "reset")
             setter(session_id, None if cleared else value)
             if cleared:
                 model, effort = runner.preferences(session_id)

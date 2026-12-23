@@ -32,6 +32,8 @@ on trust.
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import plistlib
 import shlex
@@ -39,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 #: One service per machine — the usage model is one Halyard per machine, so
@@ -243,6 +246,43 @@ def _bootstrap(path: Path) -> subprocess.CompletedProcess[str]:
     return done
 
 
+def _working() -> list[str]:
+    """What the Halyard now running is in the middle of, in its own words.
+
+    Empty when nothing answers: a service that is hung or gone is what a
+    restart is for, and must never be what refuses one.
+    """
+    from halyard.doctor import _bridge_settings, _resolved_url
+
+    settings = _bridge_settings()
+    if settings is None:
+        return []
+    url, _ = _resolved_url(settings)
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=5) as response:
+            health = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return []
+    working = health.get("working") if isinstance(health, dict) else None
+    return [str(line) for line in working] if isinstance(working, list) else []
+
+
+def _in_the_middle_of_something() -> bool:
+    """Whether taking the running service down would cut work short, said if so.
+
+    A command goes down with the service, and a turn it was following is lost
+    to it: a workflow then waits for a reply that never comes.
+    """
+    if not loaded() or not (working := _working()):
+        return False
+    print(f"halyard: {LABEL} was left running, because it is in the middle of:")
+    for line in working:
+        print(f"  - {line}")
+    print("\n  Wait for it to finish. To cut it short, stop the service first:")
+    print("  halyard service stop && halyard service restart")
+    return True
+
+
 def install() -> int:
     """Write the LaunchAgent and load it.
 
@@ -269,6 +309,9 @@ def install() -> int:
             "halyard: run this from the Halyard checkout — the service serves "
             "from the git repository, and this directory is not in one."
         )
+        return 1
+
+    if _in_the_middle_of_something():
         return 1
 
     log = log_path()
@@ -358,6 +401,9 @@ def restart() -> int:
     permissions problem and is not one. So a loaded service is restarted with
     `kickstart -k`, which is atomic and has no gap to race in, and bootstrapping
     is kept for the case where there is genuinely nothing loaded.
+
+    **Not while it is in the middle of something.** What it runs goes down with
+    it, so it is asked first, and `stop` is how to go ahead anyway.
     """
     if not _is_macos():
         print("halyard: `service` is macOS only.")
@@ -366,6 +412,9 @@ def restart() -> int:
     path = plist_path()
     if not path.exists():
         print(f"{LABEL} is not installed. `halyard service install` sets it up.")
+        return 1
+
+    if _in_the_middle_of_something():
         return 1
 
     target = f"{domain()}/{LABEL}"
@@ -398,12 +447,22 @@ def stop() -> int:
 
     **The gate is down while nothing is serving.** A wired project denies every
     Bash command in that window, so start the local one straight after.
+
+    Returns once it is gone, which `bootout` does not: a `restart` straight
+    after would find it still loaded and try to restart what is on its way out.
     """
     if not _is_macos():
         print("halyard: `service` is macOS only.")
         return 1
 
     _launchctl("bootout", f"{domain()}/{LABEL}")
+    for _ in range(BOOTSTRAP_ATTEMPTS):
+        if not loaded():
+            break
+        time.sleep(BOOTSTRAP_PAUSE_SECONDS)
+    else:
+        print(f"halyard: {LABEL} was told to stop and is still going.")
+        return 1
     print(f"Stopped {LABEL}. It stays installed; `halyard service restart` brings it back.")
     print("  The gate is down until something serves — start `uv run halyard` now if you")
     print("  are working locally, or a wired project will deny every command.")

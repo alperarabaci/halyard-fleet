@@ -12,7 +12,9 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -87,14 +89,6 @@ def test_the_directory_is_left_unset(tmp_path: Path) -> None:
 
 
 # --- official sidecar outbox delivery ----------------------------------------
-
-
-def test_nothing_can_be_chosen() -> None:
-    """No model or effort overrides: Antigravity keeps the conversation's own."""
-    options = AntigravityRunner().options()
-
-    assert options["model"][0] == ()
-    assert options["effort"][0] == ()
 
 
 async def test_disconnected_sidecar_fails_fast_without_running_subprocesses(monkeypatch) -> None:
@@ -200,10 +194,11 @@ def test_the_runtime_spec_keeps_unattended_off_and_gate_off() -> None:
     spec = registry.get("antigravity")
 
     assert spec is not None
-    assert spec.takes_no_messages == ""
     assert spec.refuses_unattended
     assert spec.hooks.gate is False
-    assert spec.hooks.extra == ()
+    assert [(event, script) for event, _, script, _ in spec.hooks.extra] == [
+        ("PreInvocation", "stop_asked.py")
+    ]
     assert spec.install_helper is not None
     assert spec.uninstall_helper is not None
     assert spec.check_wired is not None
@@ -243,6 +238,36 @@ def test_sidecar_script_passes_large_dash_prefixed_markdown_once_without_shell(
     argv = json.loads(captured.read_text(encoding="utf-8"))
     assert argv == ["send-message", "--as-user", "--", "conv-123", body]
 
+    # A model chosen on the phone goes as one argument, before the `--`.
+    chosen = "gemini-4-neon-low"
+    sidecar_bridge.deliver_message("conv-123", "hi", model=chosen, binary=str(fake_agentapi))
+    argv = json.loads(captured.read_text(encoding="utf-8"))
+    assert argv == ["send-message", "--as-user", f"--model={chosen}", "--", "conv-123", "hi"]
+
+
+def test_the_model_the_control_plane_hands_over_reaches_agentapi(monkeypatch) -> None:
+    """Both ends of the outbox, on one answer: a field renamed at one of them
+    would lose the choice without a word."""
+    from halyard.api.app import OutboxTakeResponse
+
+    monkeypatch.syspath_prepend(str(BRIDGE))
+    import sidecar as sidecar_bridge
+
+    delivered = []
+    waiting = OutboxTakeResponse(delivery_id="d", session_id="c", text="hi", model="flash")
+    answers = iter([waiting.model_dump(), {}])
+    monkeypatch.setattr(sidecar_bridge, "_post_json", lambda *_, **__: next(answers))
+    monkeypatch.setattr(
+        sidecar_bridge,
+        "deliver_message",
+        lambda session_id, text, *, model, **_: (
+            delivered.append((session_id, text, model)) or (True, None)
+        ),
+    )
+
+    assert sidecar_bridge.poll_once("http://127.0.0.1:9") is True
+    assert delivered == [("c", "hi", "flash")]
+
 
 def test_sidecar_script_reports_json_error_and_never_retries(tmp_path: Path) -> None:
     """Even if `agentapi` exits 0 with a JSON `error` field (or exits non-zero),
@@ -277,6 +302,7 @@ def test_sidecar_and_antigravity_adapter_never_read_tokens_or_process_tables() -
     repo = Path(__file__).resolve().parent.parent
     files = [
         repo / "bridge" / "sidecar.py",
+        repo / "bridge" / "stop_asked.py",
         repo / "src" / "halyard" / "agents" / "antigravity" / "runner.py",
         repo / "src" / "halyard" / "agents" / "antigravity" / "sidecar.py",
     ]
@@ -294,6 +320,243 @@ def test_sidecar_and_antigravity_adapter_never_read_tokens_or_process_tables() -
         source = path.read_text(encoding="utf-8")
         for banned in forbidden:
             assert banned not in source, f"{path.name} must not reference {banned!r}"
+
+
+# --- the model and its level -------------------------------------------------
+
+
+def on(model: str | None, *used: str) -> AntigravityRunner:
+    return AntigravityRunner(
+        current_model=lambda _: model, is_cli_session=lambda _: False, used_models=lambda: used
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_models_configured(monkeypatch) -> None:
+    from halyard.core import config_file
+
+    monkeypatch.setattr(config_file, "runtime_settings", dict)
+
+
+async def sent_with(runner: AntigravityRunner, session_id: str = "conv-1") -> str | None:
+    """The model the next message from the phone would go with."""
+    sending = asyncio.create_task(_connected(runner).send(session_id, "hi"))
+    item = await runner.take_outbox(wait_seconds=1.0)
+    assert item is not None
+    runner.finish_outbox(item.delivery_id, ok=True)
+    assert await sending is True
+    return item.model
+
+
+def _connected(runner: AntigravityRunner) -> AntigravityRunner:
+    runner._last_seen = runner._clock()
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("model", "levels"),
+    [
+        ("gemini-4-neon-high", ("low", "medium", "high", "xhigh")),
+        # Not documented with one, so not offered: a name Antigravity does not
+        # have may run on its flash tier without a word.
+        ("gemini-4-carbon-medium", ("low", "medium", "high")),
+        ("gemini-4-hydrogen-tiered-high", ("low", "medium", "high")),
+        ("claude-opus-5-5-medium", ("low", "medium", "high")),
+        ("gemini-pro-orchestrator", None),
+        ("flash_lite", None),
+        (None, None),
+    ],
+)
+def test_the_levels_offered_are_those_of_the_model_in_use(model, levels) -> None:
+    offered = on(model).options("conv-1")
+
+    assert offered["model"] == (("flash_lite", "flash", "pro"), False)
+    assert offered.get("effort") == ((levels, True) if levels else None)
+
+
+def test_the_models_a_configuration_names_are_offered_instead(monkeypatch) -> None:
+    from halyard.core import config_file
+
+    named = ("gemini-4-neon-high", "gemini-4-carbon-medium")
+    monkeypatch.setattr(
+        config_file,
+        "runtime_settings",
+        lambda: {"antigravity": config_file.RuntimeSettings(name="antigravity", models=named)},
+    )
+
+    assert on(None, "gemini-4-hydrogen-high").options()["model"] == (named, False)
+
+
+def test_the_models_offered_are_the_ones_used_here_each_once() -> None:
+    """No list to keep: a model released this morning is offered once it has
+    answered in the app, at the level it was last used at."""
+    runner = on(
+        "gemini-5-new-high",
+        "gemini-5-new-high",
+        "gemini-4-neon-xhigh",
+        "gemini-5-new-max",
+        "gemini-4-neon-medium",
+        "gemini-pro-orchestrator",
+    )
+
+    options = runner.options("conv-1")
+
+    assert options["model"] == (
+        ("gemini-5-new-high", "gemini-4-neon-xhigh", "gemini-pro-orchestrator"),
+        False,
+    )
+    # And a level no list knows of, because it has answered: only that model's.
+    assert options["effort"] == (("low", "medium", "high", "max"), True)
+
+
+def test_a_model_nobody_uses_any_more_is_not_offered(tmp_path: Path) -> None:
+    from halyard.agents.antigravity.models import used_lately
+
+    home = antigravity_home(tmp_path, {"old": None, "older": None, "new": None})
+    now = time.time()
+    day = 24 * 3600
+    for name, model, age in (
+        ("older", "gemini-3-gone-high", 31 * day),
+        ("old", "gemini-4-carbon-high", 2 * day),
+        ("new", "gemini-4-neon-high", 0),
+    ):
+        log = home / "brain" / name / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps({"type": "PLANNER_RESPONSE", "model": model}) + "\n")
+        os.utime(log, (now - age, now - age))
+
+    assert used_lately(home) == ("gemini-4-neon-high", "gemini-4-carbon-high")
+    assert used_lately(tmp_path / "nothing-here") == ()
+
+
+async def test_a_level_is_the_same_model_under_another_name() -> None:
+    runner = on("gemini-4-neon-high")
+    assert await sent_with(runner) is None, "nothing chosen: the conversation's own answers"
+
+    runner.set_effort("conv-1", "Low")
+
+    assert await sent_with(runner) == "gemini-4-neon-low"
+    assert runner.preferences("conv-1") == ("gemini-4-neon-low", "low")
+    assert await sent_with(runner, "conv-2") is None, "each conversation keeps its own"
+
+
+async def test_a_level_given_back_leaves_the_model_that_was_chosen() -> None:
+    runner = on("gemini-4-neon-high")
+    runner.set_model("conv-1", "gemini-4-carbon-medium")
+    runner.set_effort("conv-1", "low")
+    assert await sent_with(runner) == "gemini-4-carbon-low"
+
+    runner.set_effort("conv-1", None)
+    assert await sent_with(runner) == "gemini-4-carbon-medium"
+
+    # A model brings its own level: one chosen for the last model goes with it.
+    runner.set_effort("conv-1", "low")
+    runner.set_model("conv-1", "gemini-4-hydrogen-high")
+    assert await sent_with(runner) == "gemini-4-hydrogen-high"
+
+    runner.set_effort("conv-1", "low")
+    runner.set_model("conv-1", None)
+    assert await sent_with(runner) is None
+
+
+def test_the_model_in_use_is_read_from_the_last_answer(tmp_path: Path) -> None:
+    from halyard.agents.antigravity.models import model_of
+
+    home = antigravity_home(tmp_path, {"conv-1": "driver"})
+    log = home / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-carbon-high"},
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+        {"type": "RUN_COMMAND", "model": "not an answer"},
+        {"type": "PLANNER_RESPONSE", "status": "RUNNING"},
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in records) + "{half a li")
+
+    assert model_of("conv-1", home) == "gemini-4-neon-high"
+    assert model_of("never-heard-of", home) is None
+
+
+# --- stopping a turn ----------------------------------------------------------
+
+
+def test_a_turn_ends_at_the_step_after_it_was_asked_to_and_only_once() -> None:
+    runner = on(None)
+    assert runner.step("conv-1", first=True) is False
+
+    assert runner.stop("conv-1") is True
+
+    assert runner.step("conv-2", first=False) is False, "another conversation's turn goes on"
+    assert runner.step("conv-1", first=False) is True
+    assert runner.turn_ended("conv-1") is True
+    # Whether or not the next message's first call is counted from nothing.
+    assert runner.step("conv-1", first=False) is False, "the next message is answered"
+
+
+def test_there_is_nothing_to_stop_before_a_turn_or_after_it() -> None:
+    runner = on(None)
+    assert runner.stop("conv-1") is False
+
+    runner.step("conv-1", first=True)
+    assert runner.turn_ended("conv-1") is False
+
+    assert runner.stop("conv-1") is False
+
+
+def test_a_stop_that_came_too_late_does_not_reach_the_next_turn() -> None:
+    """Answered before its next step, or cancelled at the desk, which no hook
+    tells of: a stop left standing would end whatever is asked for next."""
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.stop("conv-1")
+    runner.turn_ended("conv-1")
+    assert runner.step("conv-1", first=False) is False
+
+    runner.stop("conv-1")
+    assert runner.step("conv-1", first=True) is False
+    assert runner.step("conv-1", first=False) is False
+
+
+def test_a_turn_waiting_for_a_command_is_stopped_when_that_wakes_it() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.turn_ended("conv-1", still_working=True)
+
+    assert runner.stop("conv-1") is True
+
+    assert runner.step("conv-1", first=True) is True
+
+
+async def test_a_message_sent_to_a_waiting_conversation_takes_the_stop_back() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.turn_ended("conv-1", still_working=True)
+    runner.stop("conv-1")
+
+    await sent_with(runner)
+
+    assert runner.step("conv-1", first=True) is False
+
+
+async def test_a_message_sent_while_a_turn_is_going_leaves_the_stop_standing() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    runner.stop("conv-1")
+
+    await sent_with(runner)
+
+    assert runner.step("conv-1", first=False) is True
+
+
+def test_a_subagent_ends_with_the_conversation_it_works_for() -> None:
+    runner = on(None)
+    runner.step("conv-1", first=True)
+    assert runner.step("conv-1", first=True, subagent=True) is False
+
+    runner.stop("conv-1")
+
+    assert runner.step("conv-1", first=True, subagent=True) is True
+    assert runner.step("conv-1", first=False) is True, "and the turn itself is still stopped"
 
 
 # --- the bridge --------------------------------------------------------------

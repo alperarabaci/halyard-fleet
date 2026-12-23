@@ -1091,12 +1091,59 @@ def test_a_turn_that_said_nothing_is_not_relayed(tmp_path: Path) -> None:
     assert received == []
 
 
-@pytest.mark.parametrize("reason", ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"])
-def test_antigravity_non_normal_termination_skips_replaying_old_reply(
+def test_antigravity_s_stop_while_its_work_goes_on_says_so(tmp_path: Path) -> None:
+    """It stops to wait for a command it left running and goes on when that
+    ends. The words are its own, and not yet its answer."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Waiting for tests."}]
+    )
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay({**antigravity_stop(transcript), "fullyIdle": False}, HALYARD_URL=url)
+        run_relay(antigravity_stop(transcript), HALYARD_URL=url)
+
+    assert [body["text"] for body in received] == ["Waiting for tests."] * 2
+    assert received[0]["still_working"] is True
+    assert "still_working" not in received[1]
+
+
+def test_a_subagent_s_stop_is_not_the_conversation_s_reply(tmp_path: Path) -> None:
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "found it"}]
+    )
+    stop = antigravity_stop(transcript)
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay({**stop, "rootConversationId": "conv-0"}, HALYARD_URL=url)
+        run_relay({**stop, "rootConversationId": "conv-1"}, HALYARD_URL=url)
+
+    assert [body["session_id"] for body in received] == ["conv-1"]
+    assert received[0]["text"] == "found it"
+
+
+@pytest.mark.parametrize("reason", ["ERROR", "MAX_INVOCATIONS", "SOMETHING_NEW"])
+def test_an_antigravity_turn_that_stopped_without_a_reply_says_why(
     tmp_path: Path, reason: str
 ) -> None:
-    """Canceled or errored turns must not replay the previous turn's
-    `PLANNER_RESPONSE` from `transcript.jsonl`; log the reason and exit 0."""
+    """Skipped in silence, it looked from the phone like a turn still going.
+    There is no `text`: what went wrong must never be taken for a reply."""
+    transcript = antigravity_transcript(
+        tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "stale reply"}]
+    )
+    stop = {**antigravity_stop(transcript, termination=reason), "error": "503 overloaded"}
+
+    with control_plane(body={"delivered": True}) as (url, received):
+        run_relay(stop, HALYARD_URL=url)
+
+    [body] = received
+    assert (body["stopped"], body["error"]) == (reason, "503 overloaded")
+    assert "text" not in body
+
+
+@pytest.mark.parametrize("reason", ["USER_CANCELED"])
+def test_a_cancelled_antigravity_turn_says_nothing(tmp_path: Path, reason: str) -> None:
+    """Whoever cancelled it knows. It must not replay the previous turn's
+    `PLANNER_RESPONSE` from `transcript.jsonl` either; log the reason, exit 0."""
     transcript = antigravity_transcript(
         tmp_path, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "stale reply"}]
     )
@@ -1565,3 +1612,86 @@ def test_the_retry_is_known_as_the_same_call_and_anything_else_is_not() -> None:
     refused, retried, forced, unsandboxed = [asked["call_digest"] for asked in received]
     assert refused == retried
     assert len({refused, forced, unsandboxed}) == 3
+
+
+# --- a turn `/stop` was pressed for -------------------------------------------
+
+STOP_ASKED = REPO / "bridge" / "stop_asked.py"
+
+STEP_PAYLOAD = {
+    "hookEventName": "PreInvocation",
+    "invocationNum": 3,
+    "conversationId": "conv-1",
+    "rootConversationId": "conv-1",
+    "modelName": "gemini-4-neon-high",
+    "lastUserInput": "something private",
+}
+
+
+def test_a_turn_asked_to_stop_is_ended_before_the_model_is_called() -> None:
+    with control_plane(body={"stop": True}) as (url, received):
+        result = run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    # As documented for a `PreInvocation` that blocks. An unknown key at the top
+    # would make Antigravity drop the whole answer.
+    assert json.loads(result.stdout) == {
+        "injectSteps": [{"errorMessage": {"userMessage": "Stopped from the phone, with Halyard."}}],
+        "terminationBehavior": "terminate",
+    }
+    assert received == [
+        {"agent_id": "antigravity", "session_id": "conv-1", "first": False, "subagent": False}
+    ]
+
+
+def test_the_step_hook_says_what_the_control_plane_reads() -> None:
+    from halyard.api.app import TurnStepBody
+
+    with control_plane(body={"stop": False}) as (url, received):
+        run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    assert set(received[0]) == set(TurnStepBody.model_fields)
+
+
+@pytest.mark.parametrize(
+    ("changed", "told"),
+    [
+        ({"invocationNum": 0}, {"session_id": "conv-1", "first": True, "subagent": False}),
+        ({"conversationId": "sub-1"}, {"session_id": "conv-1", "first": False, "subagent": True}),
+        # Antigravity before 2.38.0 names no root.
+        (
+            {"rootConversationId": None},
+            {"session_id": "conv-1", "first": False, "subagent": False},
+        ),
+    ],
+    ids=["first", "subagent", "no-root"],
+)
+def test_a_step_says_whose_turn_it_is(changed: dict, told: dict) -> None:
+    with control_plane(body={"stop": False}) as (url, received):
+        result = run(STOP_ASKED, {**STEP_PAYLOAD, **changed}, HALYARD_URL=url)
+
+    assert json.loads(result.stdout) == {}
+    assert received == [{"agent_id": "antigravity", **told}]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"body": {}},
+        {"body": {"stop": "yes"}},
+        {"raw": b"not json"},
+        {"status": 500, "body": {"stop": True}},
+    ],
+    ids=["empty", "not-a-yes", "unreadable", "error"],
+)
+def test_anything_but_a_clear_stop_lets_the_turn_go_on(answer: dict) -> None:
+    with control_plane(**answer) as (url, _):
+        result = run(STOP_ASKED, STEP_PAYLOAD, HALYARD_URL=url)
+
+    assert (result.returncode, json.loads(result.stdout)) == (0, {})
+
+
+@pytest.mark.parametrize("payload", [STEP_PAYLOAD, {}, [], "not json"])
+def test_a_turn_goes_on_with_nothing_listening_or_nothing_to_read(payload: object) -> None:
+    result = run(STOP_ASKED, payload, HALYARD_URL="http://127.0.0.1:9")
+
+    assert (result.returncode, json.loads(result.stdout)) == (0, {})

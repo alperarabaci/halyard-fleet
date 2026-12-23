@@ -11,7 +11,7 @@ Antigravity works in **manual-only mode** in Halyard:
   and refuses automated workflows (`/workflow`) targeting Antigravity. Use
   Claude or Codex (GPT) for those steps instead.
 - **No Telegram approval gate.** Tool approvals stay in Antigravity Desktop;
-  Halyard wires only the `Stop` hook so replies return to Telegram.
+  Halyard wires the hooks that bring replies to Telegram and let `/stop` end a turn.
 - **Sidecar delivery for manual messages.** Messages you type and manual
   `/transition` hand-overs are delivered to your open Antigravity Desktop
   conversations through Antigravity's official sidecar mechanism.
@@ -81,7 +81,7 @@ the Halyard checkout:
 uv run halyard wire
 ```
 
-This writes `.agents/hooks.json` (with the `Stop` relay only — no gate) and
+This writes `.agents/hooks.json` (the reply and `/stop` hooks — no gate) and
 installs `~/.gemini/config/sidecars/halyard/sidecar.json`.
 
 **5. Enable the `"halyard"` sidecar in `~/.gemini/config/config.json`.** Halyard

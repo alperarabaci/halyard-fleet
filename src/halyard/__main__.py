@@ -14,6 +14,12 @@ from halyard.config import Settings
 from halyard.core.redaction import SecretRedactingFilter
 from halyard.logs import WeeklyFileHandler, prune_bridge_logs
 
+#: How long stopping waits for the requests it holds. An approval holds one for
+#: as long as its card is open, and without a limit stopping waited with it
+#: until launchd killed the process, twenty seconds later, before any of the
+#: shutdown had run. A bridge whose request is dropped denies, as it did then.
+STOPPING_SECONDS = 5
+
 
 def configure_logging(
     *,
@@ -277,7 +283,12 @@ def serve() -> None:
                 "This machine may sleep while serving; a sleeping control plane "
                 "denies every command on it."
             )
-        uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+        uvicorn.run(
+            create_app(settings),
+            host=settings.host,
+            port=settings.port,
+            timeout_graceful_shutdown=STOPPING_SECONDS,
+        )
 
 
 if __name__ == "__main__":

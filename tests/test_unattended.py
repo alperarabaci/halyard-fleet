@@ -123,4 +123,3 @@ def test_antigravity_still_refuses_unattended_while_allowing_human_messages() ->
     spec = registry.get("antigravity")
     assert spec is not None
     assert spec.refuses_unattended
-    assert spec.takes_no_messages == ""

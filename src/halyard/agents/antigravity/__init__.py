@@ -112,9 +112,10 @@ def _check_session(ref, **_) -> list[tuple[str, str]]:
 #: `Stop` written in the grouped shape has no `command` where Antigravity looks
 #: for one, so the relay never runs while everything reports itself wired.
 #:
-#: Only the relay hook is wired in `.agents/hooks.json` (no gate — see
-#: `gate=False`), alongside the global sidecar definition installed by
-#: `install_helper` for operator-initiated message delivery.
+#: The relay and the hook that ends a turn `/stop` was pressed for are wired in
+#: `.agents/hooks.json` (no gate — see `gate=False`), alongside the global sidecar
+#: definition installed by `install_helper` for operator-initiated message
+#: delivery.
 RUNTIME = RuntimeSpec(
     name="antigravity",
     human="Antigravity",
@@ -132,6 +133,7 @@ RUNTIME = RuntimeSpec(
         # app ignores a hook that tries to grant that, deliberately — so a
         # card on the phone only ever made it two approvals instead of one.
         gate=False,
+        extra=(("PreInvocation", None, "stop_asked.py", 10),),
     ),
     runner=_runner,
     find_session=late("halyard.agents.antigravity", "find_session"),

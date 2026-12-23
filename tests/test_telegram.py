@@ -1070,6 +1070,22 @@ async def test_stop_says_when_a_runtime_cannot_be_stopped_yet(tmp_path: Path) ->
     assert "cannot be stopped from here yet" in api.sent[-1]["text"]
 
 
+async def test_stop_says_when_the_turn_ends_later_than_it_was_asked_to(tmp_path: Path) -> None:
+    """A runtime that is stopped between two steps has not stopped yet, and its
+    cards are still asked about."""
+    channel, api, runner, _ = await wired(tmp_path)
+    runner.stops_at_next_step = True
+    runner.working.add("session-nav")
+    request = await an_approval(channel._store, session_id="session-nav", role=Role.NAVIGATOR)
+    await channel.send_approval_request(request)
+
+    await channel._handle_message(typed_in("/stop", NAV_CHAT))
+
+    assert runner.stops == ["session-nav"]
+    assert "<b>Stopping.</b> The agent's turn ends at its next step" in api.sent[-1]["text"]
+    assert await channel._store.resolution_of(request.request_id) is None
+
+
 async def test_stop_waits_for_a_runtime_that_has_to_ask(tmp_path: Path) -> None:
     """opencode's stop is a call to opencode, and it gets the session's
     directory, which is how opencode tells one project's sessions from another's."""
@@ -1509,6 +1525,30 @@ async def test_a_choice_can_be_given_back(tmp_path: Path, value: str) -> None:
     await channel._handle_message(typed_in(f"/model {value}", NAV_CHAT))
 
     assert runner.models.get("session-nav") is None
+
+
+async def test_an_effort_can_be_given_back(tmp_path: Path) -> None:
+    """Its card has a button for it, whatever the levels are."""
+    channel, api, runner, _ = await wired(tmp_path)
+    await channel._handle_message(typed_in("/effort low", NAV_CHAT))
+
+    await channel._handle_message(typed_in("/effort default", NAV_CHAT))
+
+    assert runner.efforts.get("session-nav") is None
+    assert "Cleared" in api.sent[-1]["text"]
+
+
+async def test_a_model_without_levels_says_so_rather_than_its_runtime(tmp_path: Path) -> None:
+    channel, api, runner, _ = await wired(tmp_path)
+    everything = runner.options()
+    runner.options = lambda session_id=None: (
+        everything if session_id is None else {"model": everything["model"]}
+    )
+
+    await channel._handle_message(typed_in("/effort low", NAV_CHAT))
+
+    assert runner.efforts == {}
+    assert "No <b>effort</b> to choose here" in api.sent[-1]["text"]
 
 
 async def test_a_nonsense_effort_is_refused_before_it_costs_a_turn(tmp_path: Path) -> None:
@@ -3226,9 +3266,7 @@ async def unreachable(tmp_path: Path, monkeypatch, *, says=(), raises=False):
             raise RuntimeError("the check itself broke")
         return list(says)
 
-    spec = SimpleNamespace(
-        check_available=check_available, refuses_unattended="", takes_no_messages=""
-    )
+    spec = SimpleNamespace(check_available=check_available, refuses_unattended="")
     monkeypatch.setattr(runtimes, "get", lambda name: spec if name == "opencode" else None)
     return channel, api, asked
 
