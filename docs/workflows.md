@@ -450,4 +450,5 @@ again.
 A turn a restart took down after it started is not one of those. Halyard cannot tell it
 from a turn still running, so the run goes on waiting for its answer. When the agent's
 chat shows nothing came back, **⏹ Stop the workflow** clears the run, and
-`/workflow level3 develop` sends that step afresh.
+`/workflow level3 develop` sends that step afresh. `halyard service restart` refuses while a
+run is going, so this takes a `halyard service stop`, a crash or a reboot.

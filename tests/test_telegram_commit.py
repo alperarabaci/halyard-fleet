@@ -3453,6 +3453,144 @@ async def test_a_command_stopped_after_its_run_changed_does_not_bring_the_run_ba
     assert await run_of(channel) is None
 
 
+@pytest.mark.parametrize("quiet_status", [True, False])
+async def test_words_given_while_the_work_goes_on_arrive_as_status_does(
+    wired, monkeypatch, quiet_status
+) -> None:
+    channel, api, *_ = wired
+    channel._quiet_status = quiet_status
+    silent: list[bool] = []
+
+    async def send_message(chat_id, text, *, silent=False, heard=silent, **_) -> dict:
+        heard.append(silent)
+        return {"message_id": 1}
+
+    monkeypatch.setattr(api, "send_message", send_message)
+    session, name = "id-nav", "alpha-engine-navigator"
+    for quiet in (True, False):
+        await channel.send_message(
+            session, "Hello.", agent_id="claude-code", session_name=name, quiet=quiet
+        )
+
+    assert silent == [quiet_status, False]
+
+
+async def test_a_run_that_is_going_is_work_a_restart_would_cut_short(tmp_path: Path, wired) -> None:
+    """On its way, then waiting for its reply — and not once it is stopped,
+    which is kept and waits for a person either way."""
+    channel, _, runner, repo = wired
+    flow_in(channel, repo, tmp_path, runner, **TWO_STEPS)
+    assert await channel.working() == []
+    free = asyncio.Event()
+
+    async def behind(session_id: str, began) -> bool:
+        await free.wait()
+        await began(session_id)
+        return True
+
+    runner.turn = behind
+    await channel._run_workflow("level3", CHAT, None, f"tg:{APPROVER}", start=0)
+    for _ in range(200):
+        if runner.sent:
+            break
+        await asyncio.sleep(0.01)
+    on_its_way = await channel.working()
+    free.set()
+    await settled(channel)
+    waiting = await channel.working()
+    await answered(channel, "xrev", "DECISION: wait")
+
+    assert "workflow level3 in alpha-engine, review: on its way to xrev" in on_its_way
+    assert "a message to xrev" in on_its_way
+    assert waiting == ["workflow level3 in alpha-engine, review: waiting for xrev"]
+    assert (await run_of(channel)).stopped
+    assert await channel.working() == []
+
+
+async def test_a_turn_and_a_command_still_going_are_work_too(tmp_path: Path, wired) -> None:
+    from halyard.commands import Command
+
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner)
+    channel._sent_to["xrev"] = "id-rev"
+    runner.busy = lambda session_id: session_id == "id-rev"
+
+    await channel._start_commands(
+        channel._repositories["alpha-engine"],
+        "wait",
+        (Command(name="wait", line="sleep 0.3"),),
+        CHAT,
+        None,
+    )
+    during = await channel.working()
+    await settled(channel)
+    runner.busy = lambda session_id: False
+
+    assert during == ["command wait in alpha-engine", "a turn in xrev"]
+    assert await channel.working() == []
+
+
+async def test_a_transition_s_inspection_is_work_and_stopping_ends_it(
+    tmp_path: Path, wired
+) -> None:
+    """The one a restart left behind: it went on as a session nobody knew, its
+    cards and its answer in the default chat, and its transition never sent."""
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner, close={"inspections": ("proof",), "to": "xrev"})
+    slow = Slow(channel, runner, 30)
+    channel._detach(channel._run_transition("close", CHAT, None, f"tg:{APPROVER}"), "/transition")
+    for _ in range(400):
+        if channel._inspecting:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+    during = await channel.working()
+    await asyncio.wait_for(channel.stop(), timeout=5)
+
+    assert during == ["/transition", "inspection proof · transition close"]
+    assert slow.cancelled
+    assert runner.sent == [], "what it was for is not sent without it"
+
+
+async def test_stopping_ends_a_command_and_leaves_an_agent_s_turn(tmp_path: Path, wired) -> None:
+    import os
+
+    from halyard.commands import Command
+
+    channel, _, runner, repo = wired
+    transitions_in(channel, repo, tmp_path, runner)
+    free = asyncio.Event()
+
+    async def behind(session_id: str, began) -> bool:
+        await free.wait()
+        return True
+
+    runner.turn = behind
+    await channel._forward_to_session("Go on.", f"tg:{APPROVER}", CHAT)
+    pid_file = tmp_path / "pid"
+    await channel._start_commands(
+        channel._repositories["alpha-engine"],
+        "wait",
+        (Command(name="wait", line=f"echo $$ > {pid_file}; sleep 30"),),
+        CHAT,
+        None,
+    )
+    for _ in range(400):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    [delivering] = channel._delivering
+
+    await asyncio.wait_for(channel.stop(), timeout=8)
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert not delivering.done(), "the agent's own turn is not Halyard's to end"
+    free.set()
+    await delivering
+
+
 async def test_a_step_stopped_right_after_a_restart_is_not_brought_back(
     tmp_path: Path, wired
 ) -> None:

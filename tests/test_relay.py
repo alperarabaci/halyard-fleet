@@ -28,6 +28,7 @@ class RecordingChannel:
         self.messages: list[tuple[str, str]] = []
         self.routes: list[tuple[str | None, str | None, object]] = []
         self.documents: list[tuple[str, str, str]] = []
+        self.hows: list[dict] = []
 
     async def start(self) -> None: ...
     async def stop(self) -> None: ...
@@ -42,7 +43,9 @@ class RecordingChannel:
         agent_id=None,
         session_name=None,
         project=None,
+        **how,
     ) -> str:
+        self.hows.append(how)
         self.messages.append((session_id, text))
         self.routes.append((agent_id, session_name, role))
         return "msg-1"
@@ -318,3 +321,40 @@ async def test_the_audit_line_is_valid_json(tmp_path: Path) -> None:
 
     line = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").strip()
     assert json.loads(line)["action"] == "agent.message"
+
+
+# --- a turn that is not over, or ended without a reply --------------------------
+
+
+async def test_a_reply_given_while_its_work_goes_on_is_quiet(tmp_path: Path) -> None:
+    relay, channel, *_ = build(tmp_path)
+
+    await relay.relay(session_id="s", agent_id="a", text="Waiting for tests.", still_working=True)
+    await relay.relay(session_id="s", agent_id="a", text="They pass.")
+
+    assert channel.messages == [("s", "Waiting for tests."), ("s", "They pass.")]
+    assert channel.hows == [{"quiet": True}, {}]
+
+
+async def test_a_turn_that_stopped_without_a_reply_is_said_in_halyard_s_words(
+    tmp_path: Path,
+) -> None:
+    """Not the agent's: kept as its reply, an error would be handed on as a
+    report. Masked and cut short, since nobody chose what is in it."""
+    relay, channel, *_ = build(tmp_path)
+
+    sent = await relay.relay(
+        session_id="s",
+        agent_id="a",
+        session_name="nav <1>",
+        text="",
+        stopped="MAX_INVOCATIONS",
+        error=f"<b> password={SECRET} " + "x" * 900,
+    )
+
+    assert sent is True
+    [(_, said)] = channel.messages
+    assert said.startswith("⚠️ The turn in <b>nav &lt;1&gt;</b> stopped without a reply: max inv")
+    assert "&lt;b&gt;" in said and SECRET not in said
+    assert len(said) < 500
+    assert channel.hows == [{"kind": "halyard"}]

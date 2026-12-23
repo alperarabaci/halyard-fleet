@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from halyard import __version__, unattended
 from halyard.agents import registry as runtimes
@@ -253,12 +253,26 @@ class MessageBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     session_id: str
-    text: str
+    #: Left out only for a turn that `stopped` without a reply.
+    text: str = ""
+    #: Why the turn ended, in its runtime's word, when it ended without a reply
+    #: — and what its runtime said went wrong, if anything.
+    stopped: str = ""
+    error: str = ""
+    #: The turn ended with work of its own still running in the background,
+    #: and goes on when that is done.
+    still_working: bool = False
     agent_id: str = runtimes.DEFAULT
     cwd: str | None = None
     project_dir: str | None = None
     role: Role | None = None
     session_name: str | None = None
+
+    @model_validator(mode="after")
+    def _says_something(self) -> MessageBody:
+        if "text" not in self.model_fields_set and not self.stopped:
+            raise ValueError("a message needs its text, or why the turn stopped without one")
+        return self
 
 
 class CompactionBody(BaseModel):
@@ -321,6 +335,8 @@ class OutboxTakeResponse(BaseModel):
     delivery_id: str | None = None
     session_id: str | None = None
     text: str | None = None
+    #: The model chosen from the phone; None keeps the conversation's own.
+    model: str | None = None
 
 
 class OutboxDoneBody(BaseModel):
@@ -338,11 +354,32 @@ class OutboxDoneResponse(BaseModel):
     acknowledged: bool
 
 
+class TurnStepBody(BaseModel):
+    """A turn about to call its model, from a runtime that can only be stopped
+    there."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
+    session_id: str
+    #: The turn's first call.
+    first: bool = False
+    #: A subagent's call, in the conversation it works for.
+    subagent: bool = False
+
+
+class TurnStepResponse(BaseModel):
+    stop: bool = False
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     channel: str
     project: str
     open_approvals: int
+    #: What stopping it now would cut short, a line for each — a workflow run
+    #: that is going, a command, a turn. `halyard service restart` asks first.
+    working: list[str] = Field(default_factory=list)
     #: False when this control plane cannot send messages into a session —
     #: it has no claude CLI, which is what a container looks like.
     can_send_messages: bool = False
@@ -979,10 +1016,18 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             role=body.role,
             session_name=body.session_name,
         )
+        # A runtime stopped at its next step ends the turn later than `/stop` was
+        # answered, and its runner is told here that it did.
+        ended = getattr(by_runtime.get(body.agent_id), "turn_ended", None)
+        asked = callable(ended) and ended(body.session_id, still_working=body.still_working)
         delivered = await relay.relay(
             session_id=body.session_id,
             agent_id=body.agent_id,
             text=body.text,
+            stopped=body.stopped,
+            asked=asked,
+            error=body.error,
+            still_working=body.still_working,
             cwd=body.cwd,
             project_dir=body.project_dir,
             role=body.role,
@@ -1021,6 +1066,7 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             delivery_id=item.delivery_id,
             session_id=item.session_id,
             text=item.text,
+            model=item.model,
         )
 
     @app.post("/v1/outbox/done", response_model=OutboxDoneResponse)
@@ -1033,9 +1079,22 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
         acknowledged = finish(body.delivery_id, ok=body.ok, error=body.error)
         return OutboxDoneResponse(acknowledged=bool(acknowledged))
 
+    @app.post("/v1/turns/step", response_model=TurnStepResponse)
+    async def turn_step(body: TurnStepBody) -> TurnStepResponse:
+        """Whether somebody asked for this turn to stop. Answers at once: the
+        runtime calls its model when this returns."""
+        step = getattr(by_runtime.get(body.agent_id), "step", None)
+        if not callable(step):
+            return TurnStepResponse()
+        return TurnStepResponse(
+            stop=step(body.session_id, first=body.first, subagent=body.subagent)
+        )
+
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
+        working = getattr(resolved_channel, "working", None)
         return HealthResponse(
+            working=await working() if callable(working) else [],
             channel=resolved_channel.name,
             project=settings.project_name,
             open_approvals=len(await store.list_open()),

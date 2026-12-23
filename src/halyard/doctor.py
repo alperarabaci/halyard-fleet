@@ -1038,6 +1038,7 @@ def run() -> int:
         ("hook_bridge.py", True),
         ("relay.py", False),
         ("denied.py", False),
+        ("stop_asked.py", False),
         ("sidecar.py", False),
     ):
         path = BRIDGE_DIR / name

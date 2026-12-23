@@ -15,6 +15,7 @@ exception escaping this method would eventually become an approval.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import time
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from halyard.core import grants, reads, refusals
+from halyard.core import grants, last_said, reads, refusals
 from halyard.core.approvals import (
     ApprovalRequest,
     ApprovalStore,
@@ -452,6 +453,31 @@ class QuestionService:
         return True
 
 
+#: How much of what went wrong is said in the chat.
+ERROR_SHOWN = 300
+
+
+def _stopped_without_a_reply(who: str, why: str, error: str) -> str:
+    """One line for the chat, and the start of the error under it. `why` is the
+    runtime's own word — `MAX_INVOCATIONS` — said as words."""
+    said = (
+        f"⚠️ The turn in <b>{html.escape(who)}</b> stopped without a reply: "
+        f"{html.escape(why.replace('_', ' ').lower())}."
+    )
+    shown = error.strip()[:ERROR_SHOWN]
+    return f"{said}\n\n<pre>{html.escape(shown)}</pre>" if shown else said
+
+
+def _stopped_as_asked(who: str, still_working: bool) -> str:
+    said = f"⏹ The turn in <b>{html.escape(who)}</b> has stopped."
+    if not still_working:
+        return said
+    return (
+        f"{said} Something it started is still running, and may wake it when it ends: "
+        "<code>/stop</code> again then."
+    )
+
+
 class MessageRelay:
     """Carries an agent's own words out to a channel.
 
@@ -491,12 +517,24 @@ class MessageRelay:
         session_id: str,
         agent_id: str,
         text: str,
+        stopped: str = "",
+        asked: bool = False,
+        error: str = "",
+        still_working: bool = False,
         cwd: str | None = None,
         project_dir: str | None = None,
         role: Role | None = None,
         session_name: str | None = None,
     ) -> bool:
-        """Send an agent's reply out. Returns whether it was delivered."""
+        """Send an agent's reply out. Returns whether it was delivered.
+
+        Or, for a turn that `stopped` without one, say that it did and why:
+        Halyard's words, not the agent's. Said by nobody, a turn that ran out
+        of its limits or hit an error looked from the phone like one still
+        going. One that `/stop` `asked` for is said to have stopped, and no
+        more. A reply given while the agent is `still_working` arrives without
+        a sound, as what only says how something is getting on does.
+        """
         project = project_name(project_dir, cwd, self._project)
         role = seat_of(role, session_name, self._seats)
         if (own := self._registry.own(session_id)) is not None:
@@ -524,6 +562,21 @@ class MessageRelay:
                 # Someone who has taken the decisions back to the keyboard does
                 # not want the replies buzzing on a device they are not looking at.
                 return False
+            if stopped:
+                who = session_name or agent_id
+                return await self._deliver(
+                    session_id,
+                    _stopped_as_asked(who, still_working)
+                    if asked
+                    else _stopped_without_a_reply(who, stopped, self._redactor.redact(error).text),
+                    role,
+                    agent_id=agent_id,
+                    session_name=session_name,
+                    project=project,
+                    kind=last_said.HALYARD,
+                )
+            if still_working:
+                logger.info("%s in %s stopped with work still running", agent_id, session_id)
             masked = self._redactor.redact(text)
             delivered = await self._deliver(
                 session_id,
@@ -532,6 +585,7 @@ class MessageRelay:
                 agent_id=agent_id,
                 session_name=session_name,
                 project=project,
+                **({"quiet": True} if still_working else {}),
             )
         except Exception:
             logger.exception("Could not relay a message from %s", session_id)
@@ -578,6 +632,7 @@ class MessageRelay:
         agent_id: str,
         session_name: str | None,
         project: str | None = None,
+        **how,
     ) -> bool:
         try:
             # Always as messages, however long. A reply arriving as a file has
@@ -590,6 +645,7 @@ class MessageRelay:
                 agent_id=agent_id,
                 session_name=session_name,
                 project=project,
+                **how,
             )
         except Exception:
             logger.exception("Channel refused a relayed message from %s", session_id)

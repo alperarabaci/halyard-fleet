@@ -57,8 +57,11 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 #: Antigravity's `terminationReason` for a normal completed turn. Any other
 #: non-empty reason (such as `USER_CANCELED` or `ERROR`) means no fresh final
 #: reply was produced, so reading `transcript.jsonl` would replay an earlier
-#: turn's `PLANNER_RESPONSE`.
+#: turn's `PLANNER_RESPONSE`. That the turn stopped is said instead, and why.
 ANTIGRAVITY_NORMAL_TERMINATION = "NO_TOOL_CALL"
+
+#: The one other reason nothing is said about: whoever cancelled it knows.
+ANTIGRAVITY_CANCELLED = "USER_CANCELED"
 
 
 def _safe_error(exc: Exception) -> str:
@@ -95,15 +98,20 @@ def main() -> int:
         # carries camelCase copies of every field as well, and on their own
         # those read as Antigravity's.
         runtime = declared_runtime() or ("antigravity" if camel else runtime_of(transcript))
+        stopped = ""
         if runtime == "antigravity":
-            termination = payload.get("terminationReason")
-            if (
-                isinstance(termination, str)
-                and termination.strip()
-                and termination.strip() != ANTIGRAVITY_NORMAL_TERMINATION
-            ):
-                note(f"antigravity Stop skipped: terminationReason={termination.strip()}")
+            # A subagent's stop names the conversation it works for. What it
+            # found is in that conversation's reply.
+            root = payload.get("rootConversationId")
+            if root and root != payload.get("conversationId"):
+                note("antigravity Stop skipped: a subagent's")
                 return 0
+            termination = str(payload.get("terminationReason") or "").strip()
+            if termination and termination != ANTIGRAVITY_NORMAL_TERMINATION:
+                note(f"antigravity Stop without a reply: terminationReason={termination}")
+                if termination == ANTIGRAVITY_CANCELLED:
+                    return 0
+                stopped = termination
         workspaces = payload.get("workspacePaths")
         cwd = payload.get("cwd") or (
             workspaces[0] if isinstance(workspaces, list) and workspaces else None
@@ -125,9 +133,9 @@ def main() -> int:
         # `executionNum`, `terminationReason`, `error` and `fullyIdle` — what
         # the turn did, never what it said — so the reply is read from the
         # transcript the same payload points at.
-        if text is None and runtime == "antigravity":
+        if text is None and runtime == "antigravity" and not stopped:
             text = antigravity_reply(transcript)
-        if text is None:
+        if text is None and not stopped:
             if runtime != "claude-code":
                 note(f"{runtime} Stop: no message field. keys={sorted(payload)}")
             # Nothing was said — a turn that only ran tools, for instance.
@@ -145,7 +153,13 @@ def main() -> int:
         body = {
             "session_id": session_id,
             "agent_id": runtime,
-            "text": text,
+            # No `text` for a turn that stopped without one: what went wrong is
+            # not the agent's reply, and must never be taken for it.
+            **({"stopped": stopped, "error": str(payload.get("error") or "")} if stopped else {}),
+            **({"text": text} if not stopped else {}),
+            # Antigravity stops to wait for a command it left running, says so,
+            # and goes on when that ends: its words, and not yet its answer.
+            **({"still_working": True} if payload.get("fullyIdle") is False else {}),
             "cwd": cwd,
             # Codex sets no project variable of its own, so for it the
             # session's directory is the only thing that says where this came

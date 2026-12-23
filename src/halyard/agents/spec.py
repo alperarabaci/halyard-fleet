@@ -382,10 +382,6 @@ class RuntimeSpec:
     #: one of its agents. A configuration asking for either is refused when
     #: Halyard starts, with this as the reason, and said on the phone.
     refuses_unattended: str = ""
-    #: Why Halyard sends this runtime nothing at all — a message typed for it,
-    #: a transition run by hand — or empty for one it delivers to. Said in the
-    #: chat instead of trying; its replies still come back as anyone's.
-    takes_no_messages: str = ""
 
     def on_this_machine(self) -> bool:
         return self.present() if self.present else bool(shutil.which(self.binary))

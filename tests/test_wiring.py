@@ -444,9 +444,11 @@ def test_antigravity_hooks_are_keyed_by_name_not_wrapped(tmp_path: Path) -> None
     written = antigravity_hooks(project)
     assert list(written) == ["halyard"]
     assert "hooks" not in written
-    # Its replies and nothing else: no gate, since its approvals stay in the
-    # app, and nothing that delivers, since Halyard sends it nothing.
-    assert set(written["halyard"]) == {"Stop"}
+    # Its replies, and what `/stop` ends a turn with. No gate, since its
+    # approvals stay in the app.
+    assert set(written["halyard"]) == {"Stop", "PreInvocation"}
+    [stopping] = written["halyard"]["PreInvocation"]
+    assert stopping["command"] == str(wiring.BRIDGE_DIR / "stop_asked.py")
 
 
 def test_stop_is_flat(tmp_path: Path) -> None:
@@ -470,7 +472,8 @@ def test_what_an_older_release_wired_and_this_one_does_not_is_taken_off(
     tmp_path: Path,
 ) -> None:
     """A gate, which made every call two approvals, a card and the app's own;
-    and `PreInvocation`, whose script delivered what Halyard no longer sends.
+    and a `PreInvocation` script that delivered what goes another way now, in
+    the place of the one wired there today.
     Another tool's gate, under its own name, is not Halyard's to take."""
     project = repo(tmp_path)
     (project / ".agents").mkdir()
@@ -495,8 +498,11 @@ def test_what_an_older_release_wired_and_this_one_does_not_is_taken_off(
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
 
     written = antigravity_hooks(project)
-    assert set(written["halyard"]) == {"Stop"}
+    assert set(written["halyard"]) == {"Stop", "PreInvocation"}
     assert [h["command"] for h in written["halyard"]["Stop"]] == [relay]
+    assert [h["command"] for h in written["halyard"]["PreInvocation"]] == [
+        str(wiring.BRIDGE_DIR / "stop_asked.py")
+    ]
     assert written["safety-gate"]["PreToolUse"][0]["hooks"][0]["command"] == "/x.sh"
 
 
@@ -544,8 +550,8 @@ def test_wiring_antigravity_twice_does_not_duplicate_the_hook(tmp_path: Path) ->
     wiring.wire(project, runtimes=(ANTIGRAVITY,))
 
     spec = antigravity_hooks(project)["halyard"]
-    assert set(spec) == {"Stop"}
-    assert len(spec["Stop"]) == 1
+    assert set(spec) == {"Stop", "PreInvocation"}
+    assert len(spec["Stop"]) == len(spec["PreInvocation"]) == 1
 
 
 def test_unwiring_antigravity_removes_the_whole_name(tmp_path: Path) -> None:
@@ -657,6 +663,55 @@ def test_unwiring_claude_only_project_leaves_antigravity_sidecar_alone(tmp_path:
     wiring.unwire(cl_project)
 
     assert sidecar.sidecar_path().exists()
+
+
+def two_antigravity_projects(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """Both wired, both in the configuration this machine reads."""
+    made = []
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        made.append(repo(tmp_path / name))
+    (tmp_path / "halyard.yaml").write_text(
+        "projects:\n" + "".join(f"  p{i}:\n    path: {path}\n" for i, path in enumerate(made))
+    )
+    monkeypatch.chdir(tmp_path)
+    for path in made:
+        wiring.wire(path, runtimes=(ANTIGRAVITY,))
+    return made[0], made[1]
+
+
+def test_unwiring_one_project_keeps_the_sidecar_another_still_uses(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """There is one for the machine. Taken off with the first project unwired,
+    it stopped the messages of every other."""
+    from halyard.agents.antigravity import sidecar
+
+    one, two = two_antigravity_projects(tmp_path, monkeypatch)
+
+    wiring.unwire(one)
+    kept = sidecar.sidecar_path().exists()
+    said = capsys.readouterr().out
+    wiring.unwire(two)
+
+    assert kept
+    assert "sidecar kept, still used by p1" in said
+    assert "halyard" not in antigravity_hooks(one), "its own hooks still go"
+    assert not sidecar.sidecar_path().exists(), "the last one out takes it"
+
+
+def test_a_configuration_that_cannot_be_read_keeps_the_sidecar(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from halyard.agents.antigravity import sidecar
+
+    one, _ = two_antigravity_projects(tmp_path, monkeypatch)
+    (tmp_path / "halyard.yaml").write_text("projects: [not, a, mapping]\n")
+
+    wiring.unwire(one, runtimes=(ANTIGRAVITY,))
+
+    assert sidecar.sidecar_path().exists()
+    assert "could not be checked" in capsys.readouterr().out
 
 
 # --- which runtimes a project actually gets ----------------------------------

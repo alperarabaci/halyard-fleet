@@ -8,6 +8,11 @@ inside Antigravity's own process tree. Halyard never reads Antigravity tokens,
 process tables, or sockets, never retries failed deliveries automatically, and
 still refuses every unattended turn (`RuntimeSpec.refuses_unattended`).
 
+A turn is stopped the one way Antigravity documents: its `PreInvocation` hook
+(`bridge/stop_asked.py`) asks, before each call to the model, whether `/stop`
+was pressed. So this knows of every turn in a wired project, typed at the desk
+or sent from here, and ends one between two steps rather than at once.
+
 **There are two Antigravities, and they share nothing.** The desktop
 application keeps its conversations under `~/.gemini/antigravity/`; the `agy`
 CLI keeps its own under `~/.gemini/antigravity-cli/`. A conversation started in
@@ -23,9 +28,18 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from halyard.agents.antigravity.models import (
+    LEVELS,
+    levels_of,
+    model_of,
+    offered,
+    split_level,
+    used_lately,
+    with_level,
+)
 from halyard.agents.antigravity.sessions import find_session, is_cli
 
 logger = logging.getLogger(__name__)
@@ -60,6 +74,18 @@ class OutboxItem:
     delivery_id: str
     session_id: str
     text: str
+    #: The model chosen from here, as `--model` takes it; None keeps the
+    #: conversation's own.
+    model: str | None = None
+
+
+#: Where a conversation's turn is, as its hooks last said. One not heard of
+#: since Halyard started, or whose turn is over, is nowhere.
+_RUNNING = "running"
+#: Stopped to wait for something it left running, which wakes it again.
+_WAITING = "waiting"
+#: Ended by `/stop`.
+_STOPPED = "stopped"
 
 
 def find_antigravity_binary(configured: str | None = None) -> str | None:
@@ -68,6 +94,16 @@ def find_antigravity_binary(configured: str | None = None) -> str | None:
         if candidate and candidate.exists():
             return str(candidate)
     return None
+
+
+def _configured_models() -> tuple[str, ...]:
+    from halyard.core.config_file import runtime_settings
+
+    try:
+        configured = runtime_settings().get("antigravity")
+    except Exception:
+        return ()
+    return configured.models if configured else ()
 
 
 class AntigravityRunner:
@@ -80,11 +116,22 @@ class AntigravityRunner:
         delivery_timeout: float = DEFAULT_DELIVERY_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         is_cli_session: Callable[[str], bool] = is_cli,
+        current_model: Callable[[str], str | None] = model_of,
+        used_models: Callable[[], tuple[str, ...]] = used_lately,
     ) -> None:
         self._sidecar_ttl = sidecar_ttl
         self._delivery_timeout = delivery_timeout
         self._clock = clock
         self._is_cli_session = is_cli_session
+        self._current_model = current_model
+        self._used_models = used_models
+
+        #: What `/model` chose, and the model `/effort` made of the one in use.
+        self._models: dict[str, str] = {}
+        self._leveled: dict[str, str] = {}
+
+        self._turns: dict[str, str] = {}
+        self._stopping: set[str] = set()
 
         self._pending: deque[OutboxItem] = deque()
         self._has_pending: asyncio.Event | None = None
@@ -102,20 +149,98 @@ class AntigravityRunner:
         return "antigravity"
 
     def options(self, session_id: str | None = None) -> dict[str, tuple[tuple[str, ...], bool]]:
-        """No model or effort overrides: Antigravity keeps the conversation's own."""
-        return {"model": ((), True), "effort": ((), True)}
+        """The models used on this machine lately, unless `runtimes: antigravity:
+        models:` names others.
+
+        A hint, like every model list. The levels are enforced: they are those of
+        the model this conversation is on, and left out when it has none — a
+        tier, Orchestrator — or has not answered yet, so that it is not known.
+        """
+        used = self._used_models()
+        levels = LEVELS if session_id is None else levels_of(self._in_use(session_id), used)
+        return {
+            "model": (_configured_models() or offered(used), False),
+            **({"effort": (levels, True)} if levels else {}),
+        }
 
     def resolve(self, name: str):
-        return find_session(name)
+        ref = find_session(name)
+        if ref is None or (model := self._current_model(ref.session_id)) is None:
+            return ref
+        return replace(ref, model=model, effort=split_level(model)[1])
+
+    def _chosen(self, session_id: str) -> str | None:
+        return self._leveled.get(session_id) or self._models.get(session_id)
+
+    def _in_use(self, session_id: str) -> str | None:
+        return self._chosen(session_id) or self._current_model(session_id)
 
     def preferences(self, session_id: str) -> tuple[str | None, str | None]:
-        return None, None
+        chosen = self._chosen(session_id)
+        return chosen, split_level(chosen)[1] if chosen else None
 
     def set_model(self, session_id: str, model: str | None) -> None:
-        """Accepted and dropped; `options()` says there is nothing to choose."""
+        """Choose the model for messages sent from here. It brings its own level,
+        so one chosen before it goes."""
+        self._leveled.pop(session_id, None)
+        if model:
+            self._models[session_id] = model
+        else:
+            self._models.pop(session_id, None)
 
     def set_effort(self, session_id: str, effort: str | None) -> None:
-        """Accepted and dropped, as `set_model` is."""
+        """Choose the level, which is the same model under another name. Kept as
+        that whole name: a model picked in the app later may not have the level."""
+        model = self._in_use(session_id)
+        if effort is None:
+            self._leveled.pop(session_id, None)
+        elif model:
+            self._leveled[session_id] = with_level(model, effort.lower())
+
+    # --- turns, as their hooks tell of them ---------------------------------
+
+    #: `/stop` is answered at the next step, not at once; see `stop`.
+    stops_at_next_step = True
+
+    def step(self, session_id: str, *, first: bool, subagent: bool = False) -> bool:
+        """The model is about to be called in that conversation. Whether to end
+        the turn instead.
+
+        `first` is the first call of a turn. A stop still standing then was asked
+        of a turn that ended without saying so, cancelled at the desk — unless
+        this one is only waking from something it waited for.
+        """
+        if subagent:
+            # The turn is its conversation's, and ends when that takes a step.
+            return session_id in self._stopping
+        if first and self._turns.get(session_id) != _WAITING:
+            self._stopping.discard(session_id)
+        if session_id in self._stopping:
+            self._stopping.discard(session_id)
+            self._turns[session_id] = _STOPPED
+            return True
+        self._turns[session_id] = _RUNNING
+        return False
+
+    def turn_ended(self, session_id: str, *, still_working: bool = False) -> bool:
+        """That conversation stopped, for good or to wait for something it left
+        running. Whether it was `/stop` that ended it."""
+        if self._turns.get(session_id) == _STOPPED:
+            return True
+        if still_working:
+            self._turns[session_id] = _WAITING
+        else:
+            self._turns.pop(session_id, None)
+            self._stopping.discard(session_id)
+        return False
+
+    def stop(self, session_id: str, cwd: str | None = None) -> bool:
+        """Ask for that turn to end at its next step. False when none is known."""
+        del cwd
+        if self._turns.get(session_id) not in (_RUNNING, _WAITING):
+            return False
+        self._stopping.add(session_id)
+        return True
 
     def last_error(self, session_id: str) -> str | None:
         return self._last_error.get(session_id)
@@ -236,8 +361,17 @@ class AntigravityRunner:
             loop = asyncio.get_running_loop()
             future: asyncio.Future[tuple[bool, str | None]] = loop.create_future()
             self._waiters[delivery_id] = future
+            if self._turns.get(session_id) == _WAITING:
+                # Written after `/stop` to a conversation that only waits: what it
+                # begins is not what was to be stopped.
+                self._stopping.discard(session_id)
             self._pending.append(
-                OutboxItem(delivery_id=delivery_id, session_id=session_id, text=text)
+                OutboxItem(
+                    delivery_id=delivery_id,
+                    session_id=session_id,
+                    text=text,
+                    model=self._chosen(session_id),
+                )
             )
             has_pending.set()
             self._busy.add(session_id)

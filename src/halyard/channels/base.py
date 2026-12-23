@@ -50,6 +50,7 @@ class ChannelAdapter(Protocol):
         session_name: str | None = None,
         project: str | None = None,
         kind: str = "agent",
+        quiet: bool = False,
     ) -> str:
         """Send plain text. Returns a channel-side message id.
 
@@ -68,6 +69,9 @@ class ChannelAdapter(Protocol):
         for what Halyard says about one in its chat — see
         `halyard.core.last_said`. Only an agent's words are its reply: kept to
         hand on, and read by a workflow waiting on it.
+
+        `quiet` is for words nobody has to act on yet, given while the agent's
+        work goes on: a channel that can, delivers them without a sound.
         """
         ...
 
