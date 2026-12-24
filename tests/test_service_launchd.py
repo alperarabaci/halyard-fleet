@@ -459,6 +459,7 @@ def test_a_service_in_the_middle_of_something_is_left_running(
     assert plist.read_bytes() == b"<plist></plist>"
     said = capsys.readouterr().out
     assert "workflow close in app: waiting for nav" in said
+    assert "`halyard monitor` shows how far it is" in said
     assert "halyard service stop && halyard service restart" in said
 
 

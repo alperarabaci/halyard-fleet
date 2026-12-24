@@ -906,3 +906,42 @@ async def test_an_answer_after_the_moment_has_passed_is_not_taken(wired) -> None
     await settled(channel)
 
     assert not (place / "task.txt").exists()
+
+
+# --- looked in on from the desk ---------------------------------------------
+
+
+async def test_a_command_can_be_looked_in_on_while_it_runs(wired) -> None:
+    channel, _, place = wired
+    secret = "glpat-" + "a1B2" * 6
+    teach(channel, e2e=f"printf 'using {secret}\\n...'; until [ -e done ]; do sleep 0.05; done")
+
+    await channel._handle_message(typed("/command e2e"))
+    for _ in range(400):
+        await asyncio.sleep(0.02)
+        if (seen := channel.commands_seen()) and len(seen[0]["output"]) == 2:
+            break
+
+    [going] = channel.commands_seen()
+    assert (going["project"], going["command"], going["ended"]) == ("alpha-engine", "e2e", None)
+    assert going["output"][1] == "..."
+    assert secret not in str(going)
+    assert going["limit"] == running.DEFAULT_TIMEOUT
+    assert going["seconds"] >= going["quiet"] >= 0
+
+    (place / "done").touch()
+    await finished(channel)
+    [over] = channel.commands_seen()
+    assert over["ended"] == "passed"
+    assert over["seconds"] == channel.commands_seen()[0]["seconds"], "its time has stopped"
+
+
+async def test_the_next_command_takes_the_last_one_s_place(wired) -> None:
+    channel, _, _ = wired
+    teach(channel, first="exit 3", second="true")
+
+    for name, ended in (("first", "failed"), ("second", "passed")):
+        await channel._handle_message(typed(f"/command {name}"))
+        await finished(channel)
+        [seen] = channel.commands_seen()
+        assert (seen["command"], seen["ended"]) == (name, ended)

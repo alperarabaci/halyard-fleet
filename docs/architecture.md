@@ -62,6 +62,7 @@ halyard-fleet/
 │   ├── transitions.md            # inspections, and the work taken to its next stage
 │   ├── workflows.md              # transitions in order, each reply deciding the next
 │   ├── telegram.md               # the bot, its groups, models and effort
+│   ├── post-mortems.md           # the labels a project's post-mortems put on tasks
 │   ├── upkeep.md                 # jobs Halyard does about itself
 │   ├── limitations.md            # what it does not do, or not well yet
 │   ├── architecture.md           # this file
@@ -79,7 +80,8 @@ halyard-fleet/
 │   ├── api/           # the FastAPI app the bridges call
 │   ├── commands/      # a project's own commands: /command, and a transition's; how each ended
 │   ├── commits/       # /commit: the message, the warnings, the round, what an option reads
-│   ├── tasks/         # /label: the task a branch is for, its issue tracker, who was on it
+│   ├── tasks/         # /label: the task a branch is for, its issue tracker, who was on it,
+│   │                  # the labels a post-mortem asks for
 │   ├── inspections/   # a project's own inspections: the turn, kept runs, repeats
 │   ├── transitions/   # the work taken to its next stage: prompt, commands, inspections
 │   ├── workflows/     # transitions in order: decisions, runs, and their journal

@@ -112,7 +112,12 @@ DEFAULT_RULES: tuple[RedactionRule, ...] = (
     # it. That mattered less when logs only scrolled through a terminal; they
     # are written to a file now, so a miss here is a secret left on disk.
     _rule("telegram_bot_token", r"\b(\d{8,12}):AA[A-Za-z0-9_-]{30,}", rf"\g<1>:{MASK}"),
-    _rule("github_token", r"\b(gh[pousr]_)[A-Za-z0-9]{16,}", rf"\g<1>{MASK}"),
+    _rule("github_token", r"\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}", rf"\g<1>{MASK}"),
+    _rule(
+        "gitlab_token",
+        r"\b(gl(?:pat|ptt|dt|rt|cbt|imt|ft|soat|oas|agent)-)[A-Za-z0-9_\-.]{16,}",
+        rf"\g<1>{MASK}",
+    ),
     # Anthropic's own, including the long-lived `sk-ant-oat…` a `setup-token`
     # mints. Listed before the rule below, which would otherwise swallow it and
     # report every one of them as somebody else's key.

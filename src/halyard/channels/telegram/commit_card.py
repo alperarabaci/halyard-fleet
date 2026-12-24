@@ -14,6 +14,7 @@ the 64-byte `callback_data` cap and the message ceiling still come from
 from __future__ import annotations
 
 import html
+from collections.abc import Mapping, Sequence
 
 from halyard.channels.telegram.cards import CALLBACK_DATA_LIMIT, _fit
 from halyard.commits import Uncommitted
@@ -133,6 +134,27 @@ def render(
             f"<pre>{html.escape(message)}</pre>",
         ]
     )
+
+
+def render_post_mortem(name: str, project: str, put: Mapping[int, Sequence[str]]) -> str:
+    """The labels a post-mortem's header put on the tasks it names."""
+    lines = [f"\U0001f3f7 <b>Post-mortem</b> <code>{html.escape(name)}</code>"]
+    lines += [
+        f"{html.escape(project)}#{number}: <b>{html.escape(', '.join(labels))}</b>"
+        for number, labels in put.items()
+    ]
+    return "\n".join(lines)
+
+
+def together(said: Sequence[str], *, limit: int = 3500) -> list[str]:
+    """Several short texts as few messages, none of them cut."""
+    messages: list[str] = []
+    for one in said:
+        if messages and len(messages[-1]) + len(one) + 2 <= limit:
+            messages[-1] += f"\n\n{one}"
+        else:
+            messages.append(one)
+    return messages
 
 
 def render_resolved(*, project: str, message: str, outcome: str, by: str | None) -> str:

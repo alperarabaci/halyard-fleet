@@ -84,6 +84,8 @@ def test_authorization_headers_are_masked(redactor: Redactor) -> None:
     ("token", "kept"),
     [
         ("ghp_" + "a" * 36, "ghp_"),
+        ("github_pat_" + "a" * 22 + "_" + "b" * 59, "github_pat_"),
+        ("glpat-" + "a1-_" * 5, "glpat-"),
         ("sk-" + "b" * 32, "sk-"),
         ("xoxb-" + "1" * 12 + "-abcdef", "xox-"),
         ("AKIA" + "A" * 16, "AKIA"),

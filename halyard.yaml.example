@@ -324,6 +324,16 @@ projects:
     #   # offered whatever this says: nobody puts those on by hand.
     #   offer: [andon, rework]
     #   exclude: [wontfix]
+    # Post-mortems whose header names tasks and labels: when `/commit` brings
+    # one in, those labels go on those tasks. A label not in the list is put on
+    # too, and the log says so. Needs the forge token; see docs/post-mortems.md.
+    # post_mortems:
+    #   path: docs/post-mortems
+    #   labels: [pm:missing-guard, pm:flaky-test, pm:wrong-assumption]
+    #   header:                  # what your post-mortems call each field
+    #     work: work             # its own task
+    #     came_from: came_from   # the task the problem came from
+    #     labels: labels
     # Written `seats:` before 2026-09-24, and a step's `agent:` was `seat:`;
     # both still work.
     agents:

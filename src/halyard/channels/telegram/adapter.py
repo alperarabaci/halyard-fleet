@@ -85,11 +85,13 @@ from halyard.core.questions import (
 from halyard.core.questions import (
     InvalidNonceError as QuestionInvalidNonceError,
 )
+from halyard.core.redaction import Redactor
 from halyard.core.registry import SessionRegistry
 from halyard.core.said_by_a_process import the_useful_end
 from halyard.core.seats import Seat, find, for_chat, for_project, for_session
 from halyard.core.seats import _default_runtime as default_runtime
 from halyard.core.transcripts import watching_for
+from halyard.tasks import post_mortems
 from halyard.tasks.branches import work_at, work_of
 from halyard.transitions import rounds
 
@@ -254,6 +256,9 @@ TREE_TIMEOUT_SECONDS = 5.0
 #: that has not answered by then leaves them off the envelope; nothing else
 #: waits on it.
 LABELS_TIMEOUT_SECONDS = 10.0
+
+#: How much of a command's output `halyard monitor` is given: a tall window's worth.
+MONITORED_LINES = 100
 
 #: What each chat last heard, each chat's last answer per inspection, and where each
 #: piece of work's workflow has got to, with its rounds. Kept per project — see
@@ -580,6 +585,21 @@ class _Landing:
             await told(why)
         except Exception:
             logger.exception("Could not say that a message %s", what)
+
+
+@dataclass
+class _Command:
+    """A project's command while it runs, and how it ended until the project's
+    next one starts. What `halyard monitor` shows."""
+
+    name: str
+    line: str
+    limit: float
+    started: float = field(default_factory=time.monotonic)
+    output: commands_running.Output = field(default_factory=commands_running.Output)
+    #: `passed`, `failed` or `not run`, once it has ended, and how long it took.
+    ended: str | None = None
+    took: float = 0.0
 
 
 @dataclass
@@ -1187,6 +1207,8 @@ class TelegramChannel:
         self._working: dict[str, str] = {}
         #: How to end the command running in each project — `/stop`.
         self._stops: dict[str, threading.Event] = {}
+        #: The command each project is running, or the last one it ran.
+        self._commands: dict[str, _Command] = {}
         #: The workflow steps on their way, by their run's card key, so one can
         #: be called back — see `_call_back`.
         self._underway: dict[str, _Underway] = {}
@@ -1335,6 +1357,25 @@ class TelegramChannel:
             if session and runner is not None and runner.busy(session):
                 found.append(f"a turn in {seat.label}")
         return found
+
+    def commands_seen(self) -> list[dict]:
+        """Each project's command, with the last of what it printed: the one it
+        is running, or the last one it ran. Masked as everything else is that
+        leaves this process."""
+        now, mask = time.monotonic(), Redactor()
+        return [
+            {
+                "project": project,
+                "command": seen.name,
+                "line": mask.redact(seen.line).text,
+                "seconds": seen.took if seen.ended else now - seen.started,
+                "limit": seen.limit,
+                "quiet": now - (seen.output.printed_at or seen.started),
+                "ended": seen.ended,
+                "output": mask.redact(seen.output.tail(MONITORED_LINES)).text.splitlines(),
+            }
+            for project, seen in self._commands.items()
+        ]
 
     async def _after_restart(
         self, left: list[Kept], runs: list[tuple[Project, str, flowing.Run]]
@@ -2892,6 +2933,9 @@ class TelegramChannel:
         """
         stop = threading.Event()
         self._stops[project] = stop
+        seen = self._commands[project] = _Command(
+            command.name, command.line, more.get("timeout", commands_running.DEFAULT_TIMEOUT)
+        )
         at, work, result = self._clock(), None, None
         try:
             if self._database is not None:
@@ -2899,7 +2943,14 @@ class TelegramChannel:
                 work = await asyncio.to_thread(work_at, path, project)
             running = asyncio.ensure_future(
                 asyncio.to_thread(
-                    partial(commands_running.run, command.line, path, stop=stop, **more)
+                    partial(
+                        commands_running.run,
+                        command.line,
+                        path,
+                        stop=stop,
+                        output=seen.output,
+                        **more,
+                    )
                 )
             )
             try:
@@ -2913,8 +2964,15 @@ class TelegramChannel:
         finally:
             if self._stops.get(project) is stop:
                 del self._stops[project]
+            found = self._repositories.get(project)
+            not_run = found.commands_not_run.get(command.name, ()) if found else ()
+            seen.took = time.monotonic() - seen.started
+            seen.ended = (
+                commands_running.NOT_RUN
+                if result is None
+                else commands_running.outcome(result, not_run)
+            )
             if result is not None and self._database is not None:
-                found = self._repositories.get(project)
                 self._detach(
                     asyncio.to_thread(
                         partial(
@@ -2925,7 +2983,7 @@ class TelegramChannel:
                             project=project,
                             work=work,
                             command=command.name,
-                            not_run=found.commands_not_run.get(command.name, ()) if found else (),
+                            not_run=not_run,
                             ran_for=ran_for,
                         )
                     ),
@@ -3689,6 +3747,78 @@ class TelegramChannel:
             )
         await self._say("\n".join(done), here or "", thread_id)
         await self._settle_commit(proposal, outcome, user_id, here, message_id)
+
+        found = self._repositories.get(proposal.project)
+        if found is not None and found.post_mortems is not None:
+            self._detach(
+                self._label_from_post_mortems(found, proposal.path, sha, here or "", thread_id),
+                f"label from post-mortems in {sha}",
+            )
+
+    async def _label_from_post_mortems(
+        self, found: Project, path: Path, sha: str, chat_id: str, thread_id: int | None
+    ) -> None:
+        """Put the labels of each post-mortem a commit brought in on its tasks.
+
+        The chat hears of the labels that went on. What could not be used goes
+        to the log and no further: a label is a convenience, and whoever is
+        writing a post-mortem has something worse to attend to.
+        """
+        assert found.post_mortems is not None
+        files = await asyncio.to_thread(commits.brought_in, path, sha, found.post_mortems.path)
+        files = [(name, text) for name, text in files if post_mortems.is_one(name)]
+        if not files:
+            return
+        origin = await asyncio.to_thread(task_tracker.origin_of, path)
+        forge, unreachable = None, "the repository has no origin, so nothing was labelled"
+        if origin is not None:
+            try:
+                forge = task_tracker.build(origin, self._forge_tokens, declared=found.forge)
+            except task_tracker.ForgeError as refused:
+                unreachable = str(refused)
+
+        said: list[str] = []
+        for name, text in files:
+            one = post_mortems.read(
+                name,
+                text,
+                project=found.name,
+                origin=origin,
+                called=found.post_mortems.header,
+            )
+            put: dict[int, tuple[str, ...]] = {}
+            trouble = list(one.trouble)
+            if one.labels and one.tasks and forge is None:
+                trouble.append(unreachable)
+            for number in one.tasks if one.labels and forge is not None else ():
+                try:
+                    added = await asyncio.wait_for(
+                        post_mortems.label(forge, number, one.labels),
+                        timeout=LABELS_TIMEOUT_SECONDS,
+                    )
+                except (task_tracker.ForgeError, TimeoutError) as refused:
+                    trouble.append(f"{found.name}#{number}: {str(refused) or 'no answer in time'}")
+                    continue
+                if added:
+                    put[number] = added
+            new = post_mortems.unlisted(
+                dict.fromkeys(label for labels in put.values() for label in labels),
+                found.post_mortems.labels,
+            )
+            if new:
+                trouble.append(f"not in `post_mortems: labels:`: {', '.join(new)}")
+            logger.info(
+                "Post-mortem %s in %s: labelled %s; %s",
+                one.name,
+                found.name,
+                {number: list(labels) for number, labels in put.items()} or "nothing",
+                "; ".join(trouble) or "nothing wrong with it",
+            )
+            if put:
+                said.append(commit_card.render_post_mortem(one.name, found.name, put))
+        # Together: a commit that completes old ones brings in dozens at once.
+        for message in commit_card.together(said):
+            await self._say(message, chat_id, thread_id)
 
     async def _moved_since_checked(self, proposal: commits.Proposal) -> str | None:
         """Why a proposal's files are not the ones its commit option checked,

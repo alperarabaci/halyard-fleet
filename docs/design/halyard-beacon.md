@@ -1,8 +1,8 @@
 # Halyard Beacon — design outline
 
-**Status:** an outline, written before any code. Beacon is a project of its own; this file is here
-because Halyard Fleet is where the three parts were first thought through together. What is still
-open is listed at the end, and is decided in Beacon's own project.
+**Status:** [Beacon](https://github.com/halyard-fleet/halyard-beacon) exists. It records on the
+server and sends nothing yet. This page began as the outline it was built from, and stays for what
+touches the other two parts; for how Beacon works, its own documentation is the one to read.
 
 ## What it is
 
@@ -44,17 +44,18 @@ The intent is that Beacon is attached to a server and works, the way a monitorin
 to a process: the application is not changed, and its deployment is not rewritten around Beacon.
 
 One thing is asked of the build, and it is worth having with or without Beacon: **a version says
-which commit it is.** Either the image tag carries the revision (`2026.03.01-1a2b3c4d5`), read by a
-pattern the configuration gives, or the image carries the standard
-`org.opencontainers.image.revision` label. A version Beacon cannot tie to a commit is still
-reported; Cloud shows it unattached and guesses nothing.
+which commit it is.** The image carries it in the standard label
+`org.opencontainers.image.revision`, and the repository it is in beside it, in
+`org.opencontainers.image.source`. Beacon passes both as they are written, with the image's name and
+tag. A version with no label is still reported; Cloud shows it unattached and guesses nothing.
 
 ## How it works
 
 1. On start it lists the containers and sends a first `running` report.
 2. It follows the container runtime's event stream.
 3. A service whose container starts with an image other than the one it ran before has been
-   deployed. Several services changing close together are one deployment.
+   deployed. Each service is a record of its own; reading several that changed close together as one
+   deployment is Cloud's.
 4. A container that exits, restarts or changes health is reported with the version it was running.
    A restart on the same image is a restart, not a deployment.
 5. At a steady interval it sends `running` again.
@@ -62,14 +63,27 @@ reported; Cloud shows it unattached and guesses nothing.
 
 ## What it sends
 
+Field by field, in
+[Beacon's own list](https://github.com/halyard-fleet/halyard-beacon/blob/main/docs/records.md). In
+short:
+
 | Record | Says |
 |---|---|
-| `running` | server and environment, the time, and per service: image, tag, revision, state, since when |
-| `deployed` | the time, the service, the version before and the version after |
-| `exited`, `restarted`, `unhealthy`, `healthy` | the time, the service, its version, and the exit code where there is one |
+| `running` | what is on the server now, for each service: its version, state, health, and since when |
+| `deployed` | a service started running another version, and in `before` the one it ran until then |
+| `recreated` | a service got a new container on the version it already ran |
+| `exited`, `restarted`, `unhealthy`, `healthy` | what a container did, and the exit code where there is one |
+| `gap` | Beacon was not watching, from one time to another |
 
-Every record has an id of its own, so sending one twice is harmless. None of them holds text from
-inside a container.
+- Every record has an `id` of its own, so sending one twice is harmless, and the `server`, its
+  `environment` and the id of the `beacon` that wrote it: a server that is renamed is still the same
+  one.
+- A **version** is four fields: `image`, `image_id`, `revision` and `source`.
+- A **service** is its Compose project and name, `shop/api`. One given an id of its own, in
+  `service_id`, keeps its history through a rename.
+- `inferred` marks what Beacon worked out after being away: its time is when Beacon noticed.
+
+None of them holds text from inside a container.
 
 ## Reaching the container runtime without reaching secrets
 
@@ -90,6 +104,11 @@ Two things follow. Access to the socket is access to the machine, and mounting t
 does not change that: the flag covers the socket file, not what may be asked through it. And the
 line between safe and unsafe runs *inside* the container calls — the list is safe, inspecting one is
 not — so a filter that allows "containers" as a whole allows the environment.
+
+Beacon was built on **A**, with a filter of its own that is stricter than the one described here: it
+passes nothing on. It asks the runtime two fixed questions and writes the answer itself, from a fixed
+set of fields. C may join it later, for the stages A cannot see. The alternatives stay written down
+for the reasons they were weighed.
 
 ### A. A filter in front of the socket
 
@@ -148,7 +167,7 @@ Beacon calls each service's health address over HTTP, from a list in its configu
 | Sees a deployment made by hand | yes | yes | no | by version |
 
 A and C answer different questions and can live together: A for what runs and whether it stays up,
-C for how the stages of a deployment ended. Whether Beacon starts with A alone is open.
+C for how the stages of a deployment ended.
 
 A runtime that runs without root narrows every alternative: its socket is then worth one user, not
 the machine. That is a property of the server, not something Beacon can ask for.
@@ -164,11 +183,5 @@ the machine. That is a property of the server, not something Beacon can ask for.
 
 ## Open
 
-- Which alternative Beacon starts with, and whether C is added beside A.
-- How close together services must change to count as one deployment.
+- Whether C is added beside A.
 - The path to a Cloud that has no public address.
-- How a server and its environment are named, and where Beacon's configuration lives.
-- Whether the filter is written for Beacon or taken from an existing one that can filter by exact
-  path.
-- What Beacon is written in. It runs on somebody's server beside their application, so small and
-  easy to read matter more than sharing code with Fleet.

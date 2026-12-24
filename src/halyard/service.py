@@ -278,7 +278,8 @@ def _in_the_middle_of_something() -> bool:
     print(f"halyard: {LABEL} was left running, because it is in the middle of:")
     for line in working:
         print(f"  - {line}")
-    print("\n  Wait for it to finish. To cut it short, stop the service first:")
+    print("\n  Wait for it to finish; `halyard monitor` shows how far it is.")
+    print("  To cut it short, stop the service first:")
     print("  halyard service stop && halyard service restart")
     return True
 

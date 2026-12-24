@@ -232,6 +232,32 @@ async def test_health_says_what_a_restart_would_cut_short(allowing) -> None:
     assert (await client.get("/health")).json()["working"] == ["a turn in nav"]
 
 
+async def test_what_is_going_says_what_each_command_is_printing(allowing) -> None:
+    client, app = allowing
+    assert (await client.get("/v1/working")).json() == {"working": [], "commands": []}
+
+    async def working() -> list[str]:
+        return ["/transition"]
+
+    seen = {
+        "project": "shop",
+        "command": "e2e",
+        "line": "make e2e",
+        "seconds": 90.0,
+        "limit": 3600.0,
+        "quiet": 2.0,
+        "ended": None,
+        "output": ["collected 9"],
+    }
+    app.state.channel.working = working
+    app.state.channel.commands_seen = lambda: [seen]
+
+    assert (await client.get("/v1/working")).json() == {
+        "working": ["/transition"],
+        "commands": [seen],
+    }
+
+
 async def test_shutdown_leaves_nothing_open(allowing, tmp_path: Path) -> None:
     client, app = allowing
     await client.post("/v1/approvals", json=BODY)

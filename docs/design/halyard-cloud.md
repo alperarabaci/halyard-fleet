@@ -46,7 +46,8 @@ record reaches one in its own way.
 | A post-mortem | Its header names the work item it is about, and the one the problem came from. |
 
 A deployment's link does not depend on how branches are merged. It depends on one thing: the commit
-that lands on the deployed branch names its work item.
+that lands on the deployed branch names its work item. The revision that is deployed is often a merge
+commit, so it is the commits between the two revisions that are read, and not that one alone.
 
 Work that names no work item is kept and shown as unattached. Cloud does not guess.
 
@@ -60,14 +61,33 @@ Work that names no work item is kept and shown as unattached. Cloud does not gue
 - commands: which one ran, and whether it passed, failed or did not run;
 - commits: the revision, the branch and the time;
 - approvals: what was asked, how it was answered, and how long the answer took;
-- what Halyard's own turns cost, in tokens, and what each was for;
-- post-mortems found in the project, with the fields of their header.
+- what Halyard's own turns cost, in tokens, and what each was for.
 
 **Beacon** sends what runs on a server, each deployment, and what happened after it.
 
 **Cloud reads the forge itself**, with a token that can only read: the task, its labels and when
-each was added or removed, its merge requests, and the commits between two revisions. That history
-of a label is what turns it from a mark on a task into a point in time.
+each was added or removed, its merge requests, the commits between two revisions, and the header of
+each post-mortem in the repository. That history of a label is what turns it from a mark on a task
+into a point in time.
+
+## Which project a version is
+
+Beacon says what an image says about itself, and does not judge it. So what to make of a version's
+four fields is Cloud's:
+
+- **A service with a `service_id` is known by it.** Tied to its project once, it stays tied: neither a
+  new name nor a repository that moved breaks its history. The next three are for the ones without.
+- **A version is a project's when its `source` is that project's repository**, and not because it has
+  a label. An image built on somebody else's can carry their labels, and one nobody here built
+  carries its own.
+- **Addresses are compared by host and path.** `https://`, `ssh://` and `git@` spellings, and a
+  `.git` at the end, are the same repository.
+- **A repository that moved has more than one address.** Images built before the move go on naming
+  the old one.
+- **`revision` may be empty, or end in `-dirty`**, which says the image holds changes no commit has.
+  Either is kept and shown.
+- **Services deployed close together** are separate records. Reading them as one deployment is done
+  here.
 
 ## One direction
 
@@ -85,8 +105,8 @@ Times, outcomes, counts, ids, and the names of things: a step, an inspection, a 
 
 Not conversation text, diffs, file contents, command lines, working directories or anything from a
 configuration file. Fleet does hold some of that on its own machine — the command an approval was
-about, the text a kept inspection read — and it stays there. Of a post-mortem, its header and where
-the file is; not its body.
+about, the text a kept inspection read — and it stays there. Of a post-mortem, Cloud
+takes the header and where the file is; not the body.
 
 ## What Fleet has to gain first
 
@@ -97,8 +117,6 @@ each command ended, who was on a work item and what its own turns were for. What
 - **A project is a local name.** Where it lives on its forge is read when needed and not kept, and
   Cloud needs it to find the task.
 - **There is no way out.** `halyard export` is a whole backup, secrets included, and not a feed.
-- **Post-mortems are not found.** Planned: Fleet is told a directory and reads the header of what
-  is in it. The project writes that header, class included, in the shape Fleet documents.
 
 Each is Fleet's own work, general to anyone who runs it, and useful there without Cloud.
 
@@ -141,11 +159,18 @@ machine only and a rule nobody applied are post-mortems too, and most never touc
 
 The project writes them, in its own directory and its own words, and goes on using them there. What
 makes them countable as well is a header in a known shape: the work item, the work item the problem
-came from, a class, the mechanism chosen, whether that was verified. Fleet finds them and sends the
-header.
+came from, and the labels that say what kind it was. The project does the classifying and owns the
+words.
 
-A record written before the header existed can be completed afterwards: the commit that added it
-names its work item. One that cannot be completed is left out.
+- Fleet reads the header of one it commits and puts those labels on those work items, so the forge
+  has them. It keeps nothing more: [Post-mortems](../post-mortems.md).
+- Cloud reads the forge: the labels on the tasks, and the headers in the repository. It counts
+  post-mortems by file, since a task carries a label once however many gave it, and the header is
+  what tells a post-mortem's own work item from the one the problem came from.
+
+Those written before the header existed are completed by the project's own agents, from the commit
+that added each one, which names its work item. Bringing that history in is Cloud's work, not
+Fleet's. One that cannot be completed is left out.
 
 ## Where it runs
 
@@ -161,6 +186,7 @@ names its work item. One that cannot be completed is left out.
 - How records arrive, and what Cloud keeps them in.
 - History: how much of what Fleet already holds is sent when sending is first turned on.
 - Where Cloud gets the commits between two revisions: from the forge, or from a clone it keeps.
+- How close together services must change to be read as one deployment.
 - What Cloud shows first, and where: a screen, a report, a message on the phone.
 - The agents' own tokens. Fleet reads what its own turns cost and not what the working agents
   spend, so the cost of a work item is partial until it does.
