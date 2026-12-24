@@ -42,21 +42,24 @@ def answer(session: str = "s-1") -> dict:
 
 def test_one_row_per_model_with_the_cache_kept_apart_from_the_question() -> None:
     """The measured turn: two tokens of question, 46,103 written to the cache."""
-    [turn] = turns_used(answer(), purpose="check claims", project="alpha-engine")
+    [turn] = turns_used(
+        answer(), purpose="check claims", project="alpha-engine", work="alpha-engine#361"
+    )
 
     assert turn.model == "claude-sonnet-5"
     assert (turn.input_tokens, turn.output_tokens) == (2, 4)
     assert (turn.cache_write_tokens, turn.cache_read_tokens) == (46103, 0)
     assert turn.cost_usd == 0.184456
     assert (turn.purpose, turn.project, turn.session_id) == ("check claims", "alpha-engine", "s-1")
+    assert turn.work == "alpha-engine#361"
 
 
 def test_without_a_breakdown_the_turns_own_usage_is_the_row() -> None:
     without = {key: value for key, value in answer().items() if key != "modelUsage"}
 
-    [turn] = turns_used(without)
+    [turn] = turns_used(without, work="alpha-engine#361")
 
-    assert turn.model is None
+    assert (turn.model, turn.work) == (None, "alpha-engine#361")
     assert turn.cache_write_tokens == 46103
     assert turn.cost_usd == 0.184456
 

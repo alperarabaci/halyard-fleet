@@ -780,22 +780,29 @@ async def test_what_it_used_is_one_row_with_the_cache_apart(monkeypatch, tmp_pat
     database = tmp_path / "halyard.db"
 
     await CodexRunner(usage_path=database).ask(
-        "look", session_id="the-callers-id", model="gpt-5.6-luna", purpose="inspect proof · repeat"
+        "look",
+        session_id="the-callers-id",
+        model="gpt-5.6-luna",
+        purpose="inspect proof",
+        project="shop",
+        work="shop#361",
     )
 
     with sqlite3.connect(database) as db:
         [row] = db.execute(
             "SELECT runtime, session_id, model, purpose, input_tokens, output_tokens, "
-            "cache_read_tokens FROM turn_usage"
+            "cache_read_tokens, project, work FROM turn_usage"
         ).fetchall()
     assert row == (
         "codex",
         "the-callers-id",
         "gpt-5.6-luna",
-        "inspect proof · repeat",
+        "inspect proof",
         3840,
         126,
         22016,
+        "shop",
+        "shop#361",
     )
 
 

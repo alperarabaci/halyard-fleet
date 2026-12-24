@@ -444,6 +444,36 @@ async def test_a_seat_on_a_runtime_that_can_take_a_turn_is_still_left_alone(
     assert codex.asked == []
 
 
+async def test_the_record_s_turn_names_the_work_the_project_is_on(tmp_path: Path) -> None:
+    """Its tokens are found by it: the turn is in no agent's conversation."""
+    import subprocess
+
+    repo = tmp_path / "shop"
+    subprocess.run(["git", "init", "-q", "-b", "361-round-the-fees", str(repo)], check=True)
+    (repo / "pre.md").write_text("record", encoding="utf-8")
+    transcript(tmp_path / "9f1c2b3a-0000-0000-0000-000000000000.jsonl", ("assistant", "done"))
+    given: list[str | None] = []
+
+    class Asked(FakeRunner):
+        async def ask(self, text: str, **how) -> str | None:
+            given.append(how.get("work"))
+            return await super().ask(text, **how)
+
+    recorder = Recorder(
+        roots=(tmp_path,),
+        seats=[seat(project="shop", before_compaction="pre.md")],
+        projects={"shop": repo},
+        runners={"claude-code": Asked()},
+    )
+
+    assert await recorder.write(
+        session_id="9f1c2b3a-0000-0000-0000-000000000000",
+        agent_id="claude-code",
+        session_name="alpha-navigator",
+    )
+    assert given == ["shop#361"]
+
+
 async def test_a_turn_that_fails_lets_the_compaction_go_ahead(tmp_path: Path) -> None:
     """The compaction is waiting on this. Every failure has to end in the
     summary simply proceeding."""

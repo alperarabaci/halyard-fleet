@@ -71,7 +71,7 @@ phone, so you know a session is waiting at the desk.
 | `halyard sessions` | session names this machine can see |
 | `halyard rules` | the commands each project trusts to run without asking; add, export, import |
 | `halyard upkeep` | jobs Halyard does about itself — `runs-advice`: what a project could trust, from the cards it still asks; `recent` and `show` read past runs back |
-| `halyard runs` | what workflow runs did: the latest, or one work's steps and decisions |
+| `halyard runs` | what workflow runs did: the latest, or everything kept about one piece of work — its steps and decisions, its agents, commands, commits and approvals |
 | `halyard inspect` | the inspection runs Halyard kept: `recent`, `repeat` one on another model, `compare` them side by side |
 | `halyard usage` | what the turns Halyard started itself used, by model and purpose |
 | `halyard export` | everything Halyard keeps — `halyard.yaml`, the database, the audit log, prompts, kept inspections, logs, and the files your projects' configuration points at (transition prompts, inspections) — in one dated zip under `export/`, readable by you only; it holds your bot token |

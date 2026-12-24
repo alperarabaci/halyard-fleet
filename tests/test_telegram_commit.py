@@ -278,7 +278,7 @@ async def test_the_model_is_asked_with_the_house_style_and_the_cheap_model(wired
     await deliver(channel, typed("/commit"))
 
     assert runner.models == ["sonnet"]
-    assert "alpha-engine#279 p2" in runner.asked[0]
+    assert "\n  p2\n" in runner.asked[0]  # alpha-engine#279 p2
 
 
 async def test_the_message_is_written_on_the_default_model_halyard_is_given(wired) -> None:
@@ -5475,6 +5475,42 @@ async def test_a_push_that_fails_still_reports_the_commit(wired) -> None:
     assert commit_count(repo) == 2
 
 
+async def test_a_branch_amended_after_its_push_gets_the_command_not_a_card(
+    tmp_path: Path, wired
+) -> None:
+    """Said before the commit, and before a model is asked for its message."""
+    channel, api, runner, repo = wired
+    a_bare_remote(tmp_path, repo)
+    git(repo, "push", "-q", "origin", "281-power-gen-minor-fixes")
+    git(repo, "commit", "-q", "--amend", "-m", "alpha-engine#279 <better>")
+    wrote(repo, "loader.py", "x = 1\n")
+
+    await deliver(channel, typed("/commit"))
+
+    said = api.sent[-1]["text"]
+    assert "Do not pull" in said
+    assert "<pre>git -C " in said and "--force-with-lease=" in said
+    assert runner.asked == []
+    assert len(channel._proposals) == 0
+
+
+async def test_a_push_origin_refuses_says_why_and_what_to_run(tmp_path: Path, wired) -> None:
+    """It used to pass on git's last line, which is advice about a man page."""
+    channel, api, _, repo = wired
+    a_bare_remote(tmp_path, repo)
+    git(repo, "push", "-q", "origin", "281-power-gen-minor-fixes")
+    wrote(repo, "loader.py", "x = 1\n")
+    await deliver(channel, typed("/commit"))
+    git(repo, "commit", "-q", "--amend", "-m", "alpha-engine#279 <better>")
+
+    await tap(channel, press(only_handle(channel), commit_card.SEND))
+
+    said = api.sent[-1]["text"]
+    assert "Committed" in said and "push failed" in said
+    assert "Do not pull" in said and "hint" not in said
+    assert "<pre>git -C " in said
+
+
 async def test_the_card_says_what_changed_not_only_which_files(wired) -> None:
     """The filenames say where an agent has been. This says what it did there,
     which is the question actually being answered by tapping Commit."""
@@ -6492,3 +6528,266 @@ async def test_time_spent_waiting_on_its_card_is_not_the_inspection_s(
     assert slow.timeout is not None and slow.timeout >= adapter.INSPECTION_CEILING_SECONDS
     assert not any("unmeasured" in sent["text"] for sent in api.sent)
     assert any(sent["text"].startswith("<b>proof</b> · ") for sent in api.sent)
+
+
+# --- what the work leaves behind ---------------------------------------------
+#
+# How a command ended, a commit, and which work a turn of Halyard's own was
+# for: kept off to one side, wherever each of them happens.
+
+
+def commands_kept(channel) -> list[tuple]:
+    from halyard.commands import journal
+
+    return [
+        (ran.command, ran.outcome, ran.why, ran.exit_code, ran.ran_for)
+        for ran in journal.of_work(channel._database, "alpha-engine#281")
+    ]
+
+
+async def test_a_command_run_by_itself_is_kept_with_how_it_ended(tmp_path: Path, wired) -> None:
+    from halyard.commands.journal import RanFor
+
+    channel, _, _, _ = wired
+    channel._database = tmp_path / "halyard.db"
+    offers(channel, tmp_path)
+
+    for name in ("test-fast", "broken", "skipped"):
+        await deliver(channel, typed(f"/command {name}"))
+
+    assert commands_kept(channel) == [
+        ("test-fast", "passed", "", 0, RanFor()),
+        ("broken", "failed", "", 1, RanFor()),
+        # The code this project says means it did not run.
+        ("skipped", "not run", "", 2, RanFor()),
+    ]
+
+
+async def test_each_command_of_a_list_is_kept_up_to_the_one_that_stopped_it(
+    tmp_path: Path, wired
+) -> None:
+    channel, _, _, _ = wired
+    channel._database = tmp_path / "halyard.db"
+    offers(channel, tmp_path)
+    found = channel._repositories["alpha-engine"]
+    channel._repositories["alpha-engine"] = replace(
+        found, command_lists={"all": ("test-fast", "broken", "lint")}
+    )
+
+    await deliver(channel, typed("/command all"))
+
+    assert [kept[:2] for kept in commands_kept(channel)] == [
+        ("test-fast", "passed"),
+        ("broken", "failed"),
+    ]
+
+
+async def test_a_command_that_leaves_the_branch_was_run_for_the_one_it_left(
+    tmp_path: Path, wired
+) -> None:
+    channel, _, _, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    found = channel._repositories["alpha-engine"]
+    channel._repositories["alpha-engine"] = replace(
+        found, commands={"next-task": "git switch -q -c 282-next"}
+    )
+
+    await deliver(channel, typed("/command next-task"))
+
+    assert git(repo, "branch", "--show-current").strip() == "282-next"
+    assert [kept[:2] for kept in commands_kept(channel)] == [("next-task", "passed")]
+
+
+async def test_a_command_stopped_from_the_chat_says_so(tmp_path: Path, wired) -> None:
+    channel, _, _, _ = wired
+    channel._database = tmp_path / "halyard.db"
+    found = channel._repositories["alpha-engine"]
+    channel._repositories["alpha-engine"] = replace(found, commands={"slow": "sleep 30"})
+
+    await channel._handle_message(typed("/command slow"))
+    for _ in range(200):
+        if "alpha-engine" in channel._stops:
+            break
+        await asyncio.sleep(0.01)
+    channel._stops["alpha-engine"].set()
+    await settled(channel)
+
+    assert [kept[:4] for kept in commands_kept(channel)] == [("slow", "not run", "stopped", None)]
+
+
+async def test_a_command_ended_because_its_step_was_called_back_is_kept(
+    tmp_path: Path, wired
+) -> None:
+    from halyard.commands.catalogue import Command
+
+    channel, _, _, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    running = asyncio.create_task(
+        channel._command_run("alpha-engine", Command("slow", "echo up && sleep 30"), repo)
+    )
+    await asyncio.sleep(0.5)
+
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await settled(channel)
+
+    assert [kept[:3] for kept in commands_kept(channel)] == [("slow", "not run", "stopped")]
+    assert channel._stops == {}
+
+
+async def test_a_step_s_command_is_kept_against_the_step(tmp_path: Path, wired) -> None:
+    """So it joins `workflow_steps`: the run, the step, and the round of it."""
+    import sqlite3
+
+    channel, _, runner, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    twice = {name: {**step, "rounds": 2} for name, step in TWO_STEPS["steps"].items()}
+    flow_in(channel, repo, tmp_path, runner, flows=TWO_STEPS["flows"], steps=twice)
+    offers(channel, tmp_path)
+    found = channel._repositories["alpha-engine"]
+    channel._repositories["alpha-engine"] = replace(
+        found,
+        transitions={
+            **found.transitions,
+            "review": replace(found.transitions["review"], commands=("test-fast",)),
+        },
+    )
+    await started(channel)
+    await answered(channel, "xrev", "DECISION: forward")
+    await answered(channel, "nav", "Look again.\nDECISION: back")
+    await answered(channel, "xrev", "DECISION: forward")
+    await answered(channel, "nav", "DECISION: done")
+
+    with sqlite3.connect(channel._database) as db:
+        joined = db.execute(
+            "SELECT s.step, s.round, s.agent, c.command, c.outcome, c.transition "
+            "FROM workflow_steps s JOIN command_runs c "
+            "ON c.workflow_run = s.run_id AND c.step = s.step AND c.round = s.round "
+            "AND c.phase IS s.phase ORDER BY s.at"
+        ).fetchall()
+    assert joined == [
+        ("review", 1, "xrev", "test-fast", "passed", "review"),
+        ("review", 2, "xrev", "test-fast", "passed", "review"),
+    ]
+
+
+async def test_a_transition_pressed_by_hand_names_itself_and_no_step(tmp_path: Path, wired) -> None:
+    from halyard.commands.journal import RanFor
+
+    channel, _, runner, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    transitions_in(
+        channel, repo, tmp_path, runner, discovery={"commands": ("test-fast",), "to": "xrev"}
+    )
+    offers(channel, tmp_path)
+
+    await deliver(channel, typed("/transition discovery"))
+
+    assert [kept[4] for kept in commands_kept(channel)] == [RanFor(transition="discovery")]
+
+
+async def test_a_commit_option_s_commands_and_its_commit_are_kept(tmp_path: Path, wired) -> None:
+    from halyard.commands.journal import RanFor
+    from halyard.commits import journal
+
+    channel, _, _, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    offers(channel, tmp_path, fast=(["test-fast"], []))
+    wrote(repo, "loader.py", "x = 1\n")
+    await deliver(channel, typed("/commit fast"))
+    handle = only_handle(channel)
+    checked = channel._proposals.peek(handle).checked_content
+
+    await tap(channel, press(handle, commit_card.MAKE))
+
+    assert [kept[4] for kept in commands_kept(channel)] == [RanFor(commit_option="fast")]
+    [made] = journal.of_work(channel._database, "281")
+    assert made.revision == git(repo, "rev-parse", "HEAD").strip()
+    assert made.content == git(repo, "rev-parse", "HEAD^{tree}").strip()
+    assert made.content.startswith(checked) or checked.startswith(made.content)
+    assert (made.project, made.work, made.branch, made.pushed) == (
+        "alpha-engine",
+        "alpha-engine#281",
+        "281-power-gen-minor-fixes",
+        False,
+    )
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_a_commit_says_whether_it_was_pushed_with_it(
+    tmp_path: Path, wired, reachable: bool
+) -> None:
+    from halyard.commits import journal
+
+    channel, _, _, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    origin = tmp_path / "origin.git"
+    if reachable:
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    git(repo, "remote", "add", "origin", str(origin))
+    wrote(repo, "loader.py", "x = 1\n")
+    await deliver(channel, typed("/commit"))
+
+    await tap(channel, press(only_handle(channel), commit_card.SEND))
+
+    [made] = journal.of_work(channel._database, "281")
+    assert made.pushed is reachable
+
+
+async def test_a_commit_git_refused_is_not_one(tmp_path: Path, wired) -> None:
+    channel, _, _, repo = wired
+    channel._database = tmp_path / "halyard.db"
+    wrote(repo, "loader.py", "x = 1\n")
+    await deliver(channel, typed("/commit"))
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+
+    await tap(channel, press(only_handle(channel), commit_card.MAKE))
+
+    assert commit_count(repo) == 1
+    assert not channel._database.exists()
+
+
+async def test_a_turn_of_halyard_s_own_is_asked_with_the_work_it_is_for(
+    tmp_path: Path, wired, monkeypatch
+) -> None:
+    channel, _, runner, repo = wired
+    given: list[tuple[str, str | None]] = []
+    real = runner.ask
+
+    async def ask(text: str, **how):
+        given.append((how["purpose"], how.get("work")))
+        return await real(text, **how)
+
+    monkeypatch.setattr(runner, "ask", ask)
+    inspections_in(channel, repo, tmp_path, proof="# proof")
+    wrote(repo, "loader.py", "x = 1\n")
+
+    await deliver(channel, typed("/commit"))
+    await channel._run_inspection("proof", CHAT, None)
+    await settled(channel)
+
+    assert given == [
+        ("commit message", "alpha-engine#281"),
+        ("inspect proof", "alpha-engine#281"),
+    ]
+
+
+async def test_a_database_that_cannot_be_written_changes_nothing_in_the_chat(
+    tmp_path: Path, wired
+) -> None:
+    channel, api, _, repo = wired
+    channel._database = tmp_path  # a directory
+    offers(channel, tmp_path)
+    wrote(repo, "loader.py", "x = 1\n")
+
+    await deliver(channel, typed("/command test-fast"))
+    assert "✅ <b>test-fast</b> finished" in api.sent[-1]["text"]
+    await deliver(channel, typed("/commit"))
+    await tap(channel, press(only_handle(channel), commit_card.MAKE))
+
+    assert commit_count(repo) == 2
+    assert "<b>Committed</b>" in api.sent[-1]["text"]

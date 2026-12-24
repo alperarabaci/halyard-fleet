@@ -6,10 +6,11 @@ A commit is a fact about a *repository*, and the only thing it borrows from the
 rest of Halyard is a way to ask a model for one sentence — which arrives as a
 callable, so nothing in here has to know that Claude Code exists.
 
-Three pieces, each testable without the other two:
+Four pieces, each testable without the others:
 
 - `repository` — what git says and what git is told. Pure subprocess work.
 - `proposals` — commits offered and not yet answered, and when they go stale.
+- `journal` — the commits made, kept in the database beside the rest of the work.
 - The channel renders them. `channels/telegram/commit_card.py` is that, kept
   apart from the approval cards for the same reason this package exists.
 """

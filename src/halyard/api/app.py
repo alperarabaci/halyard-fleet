@@ -57,6 +57,7 @@ from halyard.core.service import (
     QuestionService,
 )
 from halyard.core.transcripts import TranscriptWatcher
+from halyard.tasks.presence import Presence
 
 logger = logging.getLogger(__name__)
 
@@ -685,6 +686,10 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             "with — HALYARD_GITHUB_TOKEN or HALYARD_GITLAB_TOKEN",
             ", ".join(sorted(labelled)),
         )
+    # Which conversation was on which piece of work, and from when: what an
+    # approval was for is found through it. See `tasks.presence`.
+    if any(found.path is not None for found in known_projects.values()):
+        registry.listen(Presence(database=settings.db_path, projects=known_projects).seen)
     # Prompt files live in the codebase they describe, so they are looked for
     # there rather than beside Halyard. See `compaction.in_project`.
     project_paths = {name: found.path for name, found in known_projects.items() if found.path}

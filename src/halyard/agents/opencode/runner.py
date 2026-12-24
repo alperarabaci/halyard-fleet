@@ -267,6 +267,7 @@ class OpencodeRunner:
         session_id: str | None = None,
         purpose: str | None = None,
         project: str | None = None,
+        work: str | None = None,
         system: str | None = None,
         effort: str | None = None,
         started: Callable[[str], object] | None = None,
@@ -356,6 +357,7 @@ class OpencodeRunner:
             model=model,
             purpose=purpose,
             project=project,
+            work=work,
         )
         said = "\n".join(
             part.get("text", "")
@@ -372,6 +374,7 @@ class OpencodeRunner:
         model: str | None,
         purpose: str | None,
         project: str | None,
+        work: str | None,
     ) -> None:
         """What every step of a turn used, as one row. Never raises."""
         if self._usage_path is None:
@@ -408,6 +411,7 @@ class OpencodeRunner:
                     cache_write,
                     cache_read,
                     cost,
+                    work,
                 )
             ],
         )

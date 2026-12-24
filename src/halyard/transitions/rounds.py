@@ -1,4 +1,4 @@
-"""Which piece of work a round belongs to, and how a round is shown.
+"""What a round is, and how one is shown.
 
 A reply sent back comes round again, and nothing said so. alpha-engine#361's
 review went three times on 15 September, each time with the whole review text
@@ -16,21 +16,6 @@ no workflow.
 """
 
 from __future__ import annotations
-
-from halyard.tasks.branches import number_of
-
-
-def work_of(branch: str | None, project: str) -> str | None:
-    """What rounds and runs are counted against: the work item the branch
-    names — `alpha-engine#361` — or the branch itself when its name has no
-    number.
-
-    None on a detached head, where there is nothing to count against.
-    """
-    if not branch:
-        return None
-    number = number_of(branch)
-    return f"{project}#{number}" if number is not None else branch
 
 
 def shown(number: int, expected: int | None = None) -> str:

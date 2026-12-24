@@ -216,6 +216,23 @@ re-running commands or inspections. Conversations started in the `agy` CLI live
 in a separate store (`~/.gemini/antigravity-cli/`) and cannot receive sidecar
 deliveries — reopen the work in the Antigravity desktop app instead.
 
+## `/commit` says the branch has parted from origin
+
+origin's copy of the branch has commits yours does not, so git refuses a push — and
+advises a pull, which is right for only one of the two ways this happens. Halyard says
+which it is before it offers the commit, or when the push is refused, with the command
+for it. It runs neither itself.
+
+- **The branch was changed here after it was pushed** — an amend, a rebase, a reset.
+  Do not pull: the old commit comes back to conflict with its replacement. The command
+  is a `git push --force-with-lease` naming the exact commit it may replace, so it is
+  refused if anything else has arrived on origin since.
+- **The commits came from somewhere else** — another machine, another person. The
+  command brings them in under your own with `git pull --rebase` and pushes.
+
+Before amending, `git branch -r --contains HEAD` says whether the commit is on origin
+already. If it prints anything, make a new commit instead.
+
 ## The service is installed and launchd says it does not exist
 
 ```

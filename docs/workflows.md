@@ -419,6 +419,67 @@ GROUP BY s.run_id, s.step, s.phase, s.round;
 
 What an agent said is not kept, as the audit log does not keep it.
 
+### What else is kept about the work
+
+Under its runs, `halyard runs` shows the rest of what Halyard kept about a piece of work. Work
+that never had a workflow has these and no run:
+
+```
+shop#386 · agents
+
+  from         last heard   agent  role      runtime
+  12-28 11:58  12-28 12:26  drv    driver    claude-code
+  12-28 12:09  12-28 12:34  xrev   reviewer  codex
+
+shop#386 · commands
+
+  at           command   ended            took   for
+  12-28 12:09  test-all  failed (exit 1)  4 min  step review, round 1
+  12-28 12:23  test-all  passed           4 min  step review, round 2
+  12-28 12:36  lint      passed           6 s    commit fast
+
+shop#386 · commits
+
+  at           revision      branch              pushed
+  12-28 12:37  1cbc77539a0b  386-round-the-fees  yes
+
+shop#386 · approvals
+
+  14 asked, 12 allowed, 2 denied · open for 6 min in all
+
+shop#386 · Halyard's own turns
+
+  for             turns  output tokens
+  inspect proof   2      3,052
+  commit message  1      96
+```
+
+There is nothing to turn on. It needs a project with a `path:`, and the work is what the
+branch names, as everywhere else.
+
+| Table | A row is | What it does not say |
+|---|---|---|
+| `agents_on_work` | one conversation on one piece of work, from when it was first heard from there to the last; going to another and back is another row | how long it worked in between |
+| `command_runs` | one command Halyard ran — with `/command`, for a transition or a commit option — with `passed`, `failed` or `not run`, its exit code and how long it took | its command line, and anything it printed |
+| `commits` | one commit made with `/commit`: its revision, the id of its files, and whether it was pushed with it | a commit made at the desk or by an agent, and a push made later |
+
+Approvals are found through the conversation that asked, in the audit log. The turns Halyard
+starts itself carry the work in `turn_usage`, except one that was for no work, such as an
+inspection run again to compare models. All of it is kept since 2026-12-24.
+
+A commit's `content` is what an inspection's `Content:` line shows the start of, so whether
+what was committed is what was inspected is one query, when [inspections are
+kept](transitions.md):
+
+```sql
+SELECT i.inspection, i.status, c.revision
+FROM commits c JOIN inspection_runs i
+  ON i.project = c.project AND i.content = substr(c.content, 1, 12);
+```
+
+A record that cannot be written is lost and said in the log. It never holds up the command,
+the commit or the approval it is about.
+
 A run is kept per project beside Halyard's database, so a restart picks it up where it
 was, and there is one run per piece of work: a project has one working tree, and its
 branch says which work that is. A run waiting on an agent goes on waiting: its card

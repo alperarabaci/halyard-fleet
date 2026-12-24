@@ -176,3 +176,115 @@ def test_a_run_is_found_by_its_own_name(database: Path, capsys) -> None:
 def test_a_name_nothing_has_is_said(database: Path, capsys) -> None:
     assert runs_cli.main(["ffffffff"]) == 1
     assert "or still going" in capsys.readouterr().err
+
+
+# --- what else is kept about the work -----------------------------------------
+
+
+def beside(database: Path, work: str = "shop#361", project: str = "shop") -> None:
+    """An afternoon on one work item: two agents, two runs of the tests, one
+    inspection of Halyard's own, a commit."""
+    from halyard.commands import journal as commands
+    from halyard.commands.running import Result
+    from halyard.commits import journal as commits
+    from halyard.core import keeping, usage
+    from halyard.tasks import presence
+
+    def at(minutes: int) -> datetime:
+        return AT + timedelta(minutes=minutes)
+
+    presence.record(
+        database,
+        presence.Stay(project, work, "s-1", "claude-code", "nav", "navigator", at(0), at(35)),
+    )
+    presence.record(database, presence.Stay(project, work, "s-2", "codex", "", "", at(5), at(9)))
+    step = commands.RanFor(
+        transition="develop", workflow_run="3f2a9c1e", step="develop", phase=2, round=1
+    )
+    for result, ran_for in [
+        (Result(False, "", 252.0, exit_code=1), step),
+        (Result(False, "", 12.0, stopped=True), commands.RanFor(commit_option="fast")),
+        (Result(True, "", 3.0, exit_code=0), commands.RanFor(transition="close")),
+        (Result(True, "", 3.0, exit_code=0), commands.RanFor()),
+    ]:
+        commands.record(
+            database,
+            result,
+            at=at(10),
+            project=project,
+            work=work,
+            command="test-all",
+            ran_for=ran_for,
+        )
+    keeping.insert(
+        database,
+        commits._SCHEMA,
+        "commits",
+        {
+            "id": f"c-{work}",
+            "at": at(34).isoformat(),
+            "project": project,
+            "work": work,
+            "branch": "361-round-the-fees",
+            "revision": "1cbc77539a0b4d3f8e6c",
+            "pushed": 1,
+        },
+    )
+    usage.record(
+        database,
+        [
+            usage.Turn(
+                "claude-code", "own", "haiku", "inspect proof", project, 1, 1234, 0, 0, 0, work
+            )
+        ],
+        at=at(20),
+    )
+
+
+def test_work_with_no_workflow_shows_what_else_is_kept(database: Path, capsys) -> None:
+    beside(database)
+
+    assert runs_cli.main(["361"]) == 0
+
+    parts = capsys.readouterr().out.strip().split("\n\n")
+    headings = parts[::2]
+    said = [[line.split() for line in part.splitlines()] for part in parts[1::2]]
+    assert headings == [
+        "shop#361 · agents",
+        "shop#361 · commands",
+        "shop#361 · commits",
+        "shop#361 · Halyard's own turns",
+    ]
+    agents, ran, made, turns = said
+    assert [line[4:] for line in agents[1:]] == [
+        ["nav", "navigator", "claude-code"],
+        ["?", "codex"],
+    ]
+    assert [" ".join(line[3:]) for line in ran[1:]] == [
+        "failed (exit 1) 4 min step develop, phase 2, round 1",
+        "not run (stopped) 12 s commit fast",
+        "passed 3 s transition close",
+        "passed 3 s /command",
+    ]
+    assert made[1][2:] == ["1cbc77539a0b", "361-round-the-fees", "yes"]
+    assert turns[1] == ["inspect", "proof", "1", "1,234"]
+
+
+def test_the_runs_of_a_work_come_before_the_rest(database: Path, capsys) -> None:
+    kept(database, work="shop#361")
+    beside(database)
+
+    assert runs_cli.main(["shop#361"]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith("shop#361 · level3 · done\n")
+    assert out.index("reviewed") < out.index("shop#361 · agents") < out.index("shop#361 · commits")
+
+
+def test_a_run_asked_for_by_name_is_shown_alone(database: Path, capsys) -> None:
+    kept(database, replace(REVIEWED, ident="3f2a9c1e"), work="shop#361")
+    beside(database)
+
+    assert runs_cli.main(["3f2a9c1e"]) == 0
+
+    assert "· agents" not in capsys.readouterr().out

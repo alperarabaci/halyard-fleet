@@ -228,7 +228,11 @@ def _dollars(value: object) -> float | None:
 
 
 def turns_used(
-    answer: dict, *, purpose: str | None = None, project: str | None = None
+    answer: dict,
+    *,
+    purpose: str | None = None,
+    project: str | None = None,
+    work: str | None = None,
 ) -> list[usage.Turn]:
     """What one `--output-format json` answer used, as rows for
     `halyard.core.usage`.
@@ -252,6 +256,7 @@ def turns_used(
                 cache_write_tokens=_tokens(used.get("cacheCreationInputTokens")),
                 cache_read_tokens=_tokens(used.get("cacheReadInputTokens")),
                 cost_usd=_dollars(used.get("costUSD")),
+                work=work,
             )
             for model, used in per_model.items()
             if isinstance(used, dict)
@@ -271,6 +276,7 @@ def turns_used(
             cache_write_tokens=_tokens(used.get("cache_creation_input_tokens")),
             cache_read_tokens=_tokens(used.get("cache_read_input_tokens")),
             cost_usd=_dollars(answer.get("total_cost_usd")),
+            work=work,
         )
     ]
 
@@ -564,6 +570,7 @@ class ClaudeCodeRunner:
         session_id: str | None = None,
         purpose: str | None = None,
         project: str | None = None,
+        work: str | None = None,
         system: str | None = None,
         effort: str | None = None,
         started: Callable[[str], object] | None = None,
@@ -597,7 +604,7 @@ class ClaudeCodeRunner:
         of context as it was and 11,676 like this, for the same message.
 
         The answer is asked for as JSON, which carries what the turn used beside
-        what it said. `purpose` and `project` go on the row that records it —
+        what it said. `purpose`, `project` and `work` go on the row that records it —
         see `halyard.core.usage`. Output that is not JSON is taken as the answer
         itself, as it was before.
 
@@ -702,7 +709,7 @@ class ClaudeCodeRunner:
             # the answer, and there is nothing to record.
             return printed or None
         if self._usage_path is not None:
-            turns = turns_used(answered, purpose=purpose, project=project)
+            turns = turns_used(answered, purpose=purpose, project=project, work=work)
             await asyncio.to_thread(usage.record, self._usage_path, turns)
         answer = str(answered.get("result") or "").strip()
         if answered.get("is_error"):

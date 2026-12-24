@@ -499,6 +499,7 @@ class CodexRunner:
         session_id: str | None = None,
         purpose: str | None = None,
         project: str | None = None,
+        work: str | None = None,
         system: str | None = None,
         effort: str | None = None,
         started: Callable[[str], object] | None = None,
@@ -600,6 +601,7 @@ class CodexRunner:
                 model=chosen,
                 purpose=purpose,
                 project=project,
+                work=work,
             )
         return said
 
@@ -647,6 +649,7 @@ class CodexRunner:
         model: str | None,
         purpose: str | None,
         project: str | None,
+        work: str | None,
     ) -> None:
         """What the turn used, as the other runtimes' rows say it. Never raises."""
         if self._usage_path is None:
@@ -666,6 +669,7 @@ class CodexRunner:
                     int(used.get("cache_write_input_tokens") or 0),
                     cached,
                     None,
+                    work,
                 )
             ],
         )

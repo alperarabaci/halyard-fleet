@@ -66,7 +66,8 @@ halyard-fleet/
 │   ├── limitations.md            # what it does not do, or not well yet
 │   ├── architecture.md           # this file
 │   ├── *-notes.md, codex-*.md    # what the runtimes' hooks and sessions do, measured
-│   ├── design/                   # an adapter designed before it was built
+│   ├── design/                   # an adapter designed before it was built; Fleet's part
+│   │                             # beside Halyard Beacon and Cloud, and their outlines
 │   └── postmortem/               # what went wrong, and what changed because of it
 ├── samples/                      # eleven small projects, from one agent to a team
 ├── src/halyard/
@@ -76,9 +77,9 @@ halyard-fleet/
 │   │                  # and Antigravity (replies via Stop, hand-run messages via sidecar)
 │   ├── channels/      # the channel protocol, a stub for tests, and Telegram
 │   ├── api/           # the FastAPI app the bridges call
-│   ├── commands/      # a project's own commands: /command, and a transition's
+│   ├── commands/      # a project's own commands: /command, and a transition's; how each ended
 │   ├── commits/       # /commit: the message, the warnings, the round, what an option reads
-│   ├── tasks/         # /label: the task a branch is for, and its issue tracker
+│   ├── tasks/         # /label: the task a branch is for, its issue tracker, who was on it
 │   ├── inspections/   # a project's own inspections: the turn, kept runs, repeats
 │   ├── transitions/   # the work taken to its next stage: prompt, commands, inspections
 │   ├── workflows/     # transitions in order: decisions, runs, and their journal
@@ -88,6 +89,7 @@ halyard-fleet/
 │   ├── verify.py      # prove the gate is there, by running into it
 │   ├── wiring.py      # halyard wire / unwire
 │   ├── service.py     # the launchd service that updates itself before it starts
+│   ├── work_items.py  # everything kept about one piece of work, for halyard runs
 │   ├── *_cli.py       # init, samples, export, inspect, rules, runs, upkeep
 │   └── config.py      # the settings, read once at startup from halyard.yaml
 ├── bridge/            # what the runtimes run: stdlib-only Python, one TypeScript plugin
