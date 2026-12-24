@@ -398,6 +398,29 @@ class HealthResponse(BaseModel):
     decides_without_a_human: bool = Field(default=False)
 
 
+class CommandSeen(BaseModel):
+    """A project's command as it runs, or as it ended."""
+
+    project: str
+    command: str
+    line: str
+    seconds: float
+    #: How long it may run before it is stopped.
+    limit: float
+    #: How long since it last printed anything.
+    quiet: float
+    #: `passed`, `failed` or `not run`; None while it is running.
+    ended: str | None = None
+    output: list[str] = Field(default_factory=list)
+
+
+class WorkingResponse(BaseModel):
+    """What this Halyard is in the middle of, for `halyard monitor`."""
+
+    working: list[str] = Field(default_factory=list)
+    commands: list[CommandSeen] = Field(default_factory=list)
+
+
 def _build_channel(
     settings: Settings,
     store: ApprovalStore,
@@ -1093,6 +1116,15 @@ def create_app(settings: Settings, *, channel=None) -> FastAPI:
             return TurnStepResponse()
         return TurnStepResponse(
             stop=step(body.session_id, first=body.first, subagent=body.subagent)
+        )
+
+    @app.get("/v1/working", response_model=WorkingResponse)
+    async def what_is_going() -> WorkingResponse:
+        working = getattr(resolved_channel, "working", None)
+        seen = getattr(resolved_channel, "commands_seen", None)
+        return WorkingResponse(
+            working=await working() if callable(working) else [],
+            commands=seen() if callable(seen) else [],
         )
 
     @app.get("/health", response_model=HealthResponse)

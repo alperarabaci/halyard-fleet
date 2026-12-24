@@ -6,7 +6,7 @@
 
 **Decelerate agents, accelerate delivery**
 
-[![CI](https://github.com/alperarabaci/halyard-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/alperarabaci/halyard-fleet/actions/workflows/ci.yml)
+[![CI](https://github.com/halyard-fleet/halyard-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/halyard-fleet/halyard-fleet/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
@@ -122,7 +122,7 @@ ends on a line like `DECISION: forward` — or `back`, `wait`, and `done` at the
    the agent CLIs are:
 
    ```bash
-   git clone https://github.com/alperarabaci/halyard-fleet.git
+   git clone https://github.com/halyard-fleet/halyard-fleet.git
    cd halyard-fleet
    uv sync --extra dev
    ```

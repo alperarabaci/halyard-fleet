@@ -87,6 +87,7 @@ projects:
     labels:                           # everything about task labels
       offer: [andon, rework]          # narrows /label; empty means all of them
       exclude: [wontfix]              # never offered by /label, as patterns
+    post_mortems: NOTES/post-mortems  # /commit puts their labels on the tasks they name
     warn_if: [task-id-missing]        # the default; [] turns the warnings off
     confirmation:                     # the extra round, when a guard cannot catch it
       inquiry: NOTES/CONFIRMATION_INQUIRY.md
@@ -131,9 +132,9 @@ settings:
 `HALYARD_FORGE_TOKEN`, the name GitLab's token had while it was the only forge, still
 works: it is read as GitLab's when `HALYARD_GITLAB_TOKEN` is unset, and never as
 GitHub's. `halyard doctor` says to rename it. For a project that asks for labels —
-`labels: who_worked` or `labels: groups` — it also names the token its forge needs
-when that is not set; for any other project, `/label` says which token is missing
-when somebody uses it.
+`labels: who_worked`, `labels: groups` or `post_mortems:` — it also names the token its
+forge needs when that is not set; for any other project, `/label` says which token is
+missing when somebody uses it.
 
 `/commit` takes the whole working tree, has a message written for it in this
 repository's own style, and shows what changed rather than only which files. A project
@@ -183,6 +184,9 @@ shown above the card. `review` is the round itself, and goes to the project's na
 when the button is pressed; nothing is committed, and committing afterwards is a fresh
 `/commit` that reads the branch again. Both files belong to the project, because what
 is worth asking again is something a team learns about its own failures.
+
+**`post_mortems:` labels tasks from the project's post-mortems.** When `/commit` brings one in, the
+labels in its header go on the tasks its header names: [Post-mortems](post-mortems.md).
 
 ## When a session is compacted
 

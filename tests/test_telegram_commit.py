@@ -4354,7 +4354,7 @@ def a_suite(channel: TelegramChannel, monkeypatch, *, output: str = "1420 passed
     channel._repositories["alpha-engine"] = replace(found, commands={"test-fast": "make test-fast"})
     ran: list = []
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         ran.append((line, path, timeout))
         return Result(ok=True, output=output, seconds=94.0, exit_code=0)
 
@@ -4393,7 +4393,7 @@ def a_suite_that_does_not_run(channel: TelegramChannel, monkeypatch) -> list:
     channel._repositories["alpha-engine"] = replace(found, commands={"test-fast": "make test-fast"})
     ran: list = []
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         ran.append(line)
         return Result(ok=False, output="make: *** No rule", seconds=0.1, exit_code=127)
 
@@ -4466,7 +4466,7 @@ async def test_stop_ends_a_transition_s_command_and_the_transition_with_it(
     found = channel._repositories["alpha-engine"]
     channel._repositories["alpha-engine"] = replace(found, commands={"test-fast": "make e2e"})
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         stop.wait(5)
         return Result(ok=False, output="collecting", seconds=1.0, stopped=True)
 
@@ -4777,7 +4777,7 @@ def scoped(channel: TelegramChannel, monkeypatch) -> list:
     )
     ran: list = []
 
-    def running(line, path, *, timeout=None, on_progress=None, stop=None):
+    def running(line, path, *, timeout=None, on_progress=None, stop=None, **_):
         ran.append(line)
         return Result(ok=True, output="12 passed", seconds=3.0, exit_code=0)
 
@@ -4803,7 +4803,7 @@ def timed(channel: TelegramChannel, monkeypatch, *, limits=None, runs_out: str =
     )
     given: dict[str, float | None] = {}
 
-    def running(line, path, *, timeout=None, on_progress=None, stop=None):
+    def running(line, path, *, timeout=None, on_progress=None, stop=None, **_):
         given[line] = timeout
         if line == runs_out:
             return Result(
@@ -6346,7 +6346,7 @@ async def test_a_workflow_step_says_on_its_run_card_what_it_is_doing(
         transitions={**found.transitions, "review": review},
     )
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         on_progress(60.0, "collected 12 items")
         return Result(ok=True, output="12 passed", seconds=61.0, exit_code=0)
 
@@ -6385,7 +6385,7 @@ async def test_a_command_from_transition_by_hand_still_says_how_it_is_getting_on
     found = channel._repositories["alpha-engine"]
     channel._repositories["alpha-engine"] = replace(found, commands={"test-fast": "make test-fast"})
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         on_progress(60.0, "collected 12 items")
         on_progress(105.0, "[ 4%]")
         on_progress(105.0, "[ 4%]")
@@ -6430,7 +6430,7 @@ async def test_what_only_says_how_a_transition_is_getting_on_rings_only_when_ask
 
     api.send_message = send_message
 
-    def running(line, path, *, timeout, on_progress=None, stop=None):
+    def running(line, path, *, timeout, on_progress=None, stop=None, **_):
         on_progress(60.0, "collected 12 items")
         return Result(ok=True, output="12 passed", seconds=61.0, exit_code=0)
 

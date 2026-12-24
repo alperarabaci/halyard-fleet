@@ -73,6 +73,7 @@ phone, so you know a session is waiting at the desk.
 | `halyard upkeep` | jobs Halyard does about itself — `runs-advice`: what a project could trust, from the cards it still asks; `recent` and `show` read past runs back |
 | `halyard runs` | what workflow runs did: the latest, or everything kept about one piece of work — its steps and decisions, its agents, commands, commits and approvals |
 | `halyard inspect` | the inspection runs Halyard kept: `recent`, `repeat` one on another model, `compare` them side by side |
+| `halyard monitor` | what the running Halyard is doing, as it does it: the command a project is running, how long it has been going and what it is printing |
 | `halyard usage` | what the turns Halyard started itself used, by model and purpose |
 | `halyard export` | everything Halyard keeps — `halyard.yaml`, the database, the audit log, prompts, kept inspections, logs, and the files your projects' configuration points at (transition prompts, inspections) — in one dated zip under `export/`, readable by you only; it holds your bot token |
 | `halyard service install` | run it as a launchd service (macOS) that updates itself first |
@@ -91,8 +92,8 @@ systemd unit.
 
 `restart` and `install` leave a running service alone while it is in the middle of
 something — a workflow on its way to an agent or waiting for its reply, a command, a
-turn it started — and list what that is. Wait for it, or go ahead anyway by stopping
-it first: `halyard service stop && halyard service restart`. `stop` never asks. It
+turn it started — and list what that is. Wait for it — `halyard monitor`, or `make monitor`,
+shows how far it is — or go ahead anyway by stopping it first: `halyard service stop && halyard service restart`. `stop` never asks. It
 ends the commands and inspections Halyard is running, so a transition they were for is
 sent again by hand; a turn in an agent's own session goes on without Halyard.
 

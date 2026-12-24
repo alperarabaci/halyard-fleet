@@ -87,6 +87,7 @@ USAGE = """usage: halyard [command]
   wire [what]   put the gate on a project, by name or directory (keeps a backup)
   unwire [what] take it off again, leaving everything else in place
   service [cmd] install, restart, stop, status, uninstall — the macOS service
+  monitor       watch what the running Halyard is doing, as it does it
   usage [days]  what the turns Halyard started itself used, by model and purpose
   inspect ...   give a kept inspection to another model, and compare the runs
   runs [..]     what workflow runs did: the latest, or one work's step by step
@@ -158,6 +159,11 @@ def main() -> None:
         from halyard import service
 
         raise SystemExit(service.run(args[1] if len(args) > 1 else None))
+
+    if command == "monitor":
+        from halyard.monitor_cli import main as monitor_main
+
+        raise SystemExit(monitor_main(args[1:]))
 
     if command == "usage":
         from halyard.core.usage import main as usage_main

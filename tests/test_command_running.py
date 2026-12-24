@@ -55,6 +55,36 @@ def test_a_command_out_of_time_keeps_where_it_had_got_to(tmp_path: Path) -> None
     assert result.output == "collected 1520\n1290 passed"
 
 
+def test_what_a_command_prints_can_be_read_while_it_runs(tmp_path: Path) -> None:
+    """A test runner's dots included, before there is a line of them."""
+    import threading
+    import time
+
+    stop, output = threading.Event(), running.Output()
+    going = threading.Thread(
+        target=run,
+        args=("printf 'collected 9\\n...'; sleep 30", tmp_path),
+        kwargs={"stop": stop, "output": output},
+    )
+    going.start()
+    try:
+        until = time.monotonic() + 10
+        while output.unfinished != "..." and time.monotonic() < until:
+            time.sleep(0.02)
+        assert output.tail(5) == "collected 9\n..."
+        assert output.printed_at is not None
+    finally:
+        stop.set()
+        going.join(timeout=30)
+
+
+def test_a_byte_that_is_no_text_does_not_end_the_reading(tmp_path: Path) -> None:
+    result = run("printf 'a\\377b\\r\\n50%%\\r100%%\\n'; echo ücret; printf last", tmp_path)
+
+    assert result.ok
+    assert result.output == "a\ufffdb\n50%\n100%\nücret\nlast"
+
+
 @pytest.mark.parametrize(
     ("seconds", "said"),
     [

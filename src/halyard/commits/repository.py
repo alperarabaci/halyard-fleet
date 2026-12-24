@@ -708,6 +708,25 @@ def identified(path: Path, revision: str, *, run: Run | None = None) -> tuple[st
     return whole, tree
 
 
+def brought_in(
+    path: Path, revision: str, under: str, *, run: Run | None = None
+) -> list[tuple[str, str]]:
+    """The files a commit added or changed under a directory of the project,
+    each with its text as committed. Not the files on disk: an agent may be on
+    to the next thing by the time this is read."""
+    names = _run(
+        path,
+        *("diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z"),
+        *("--diff-filter=d", revision, "--", under),
+        run=run,
+    )
+    return [
+        (name, _run(path, "show", f"{revision}:{name}", run=run))
+        for name in names.split("\0")
+        if name
+    ]
+
+
 def push(path: Path, branch: str, *, run: Run | None = None) -> str:
     """Send the branch to `origin`, and say where it landed.
 

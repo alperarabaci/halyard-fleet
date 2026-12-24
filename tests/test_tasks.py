@@ -324,15 +324,15 @@ async def test_a_task_wearing_everything_leaves_nothing_to_offer() -> None:
 
 # --- talking to GitHub ------------------------------------------------------
 
-GITHUB = remotes.Origin(host="github.com", path="alperarabaci/halyard-fleet")
-REPO = "https://api.github.com/repos/alperarabaci/halyard-fleet"
+GITHUB = remotes.Origin(host="github.com", path="halyard-fleet/halyard-fleet")
+REPO = "https://api.github.com/repos/halyard-fleet/halyard-fleet"
 
 #: GitHub's shape: `number`, labels as objects with a `name`, `html_url`.
 GH_ISSUE = {
     "number": 42,
     "title": "Label tasks on GitHub",
     "labels": [{"id": 1, "name": "backend", "color": "ededed"}],
-    "html_url": "https://github.com/alperarabaci/halyard-fleet/issues/42",
+    "html_url": "https://github.com/halyard-fleet/halyard-fleet/issues/42",
 }
 
 
@@ -365,7 +365,7 @@ def github(answering: GitHubAnswering, host: str = "github.com", path: str = GIT
     return GitHub(host, path, "github_pat_x", client=answering.client())
 
 
-PATH = "/repos/alperarabaci/halyard-fleet"
+PATH = "/repos/halyard-fleet/halyard-fleet"
 
 
 async def test_a_github_issue_is_read_with_its_labels_and_where_it_lives() -> None:

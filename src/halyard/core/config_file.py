@@ -42,7 +42,7 @@ That is handled here rather than left to whoever writes the file.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,7 @@ _PROJECT_FIELDS = {
     "label_findings",
     "label_work",
     "confirmation",
+    "post_mortems",
     "inspections",
     # The name `inspections:` had until 2026-09-23, still read.
     "checks",
@@ -109,6 +110,35 @@ class Confirmation:
     inquiry: Path | None = None
     #: What the navigator is sent when the round is asked for.
     review: Path | None = None
+
+
+@dataclass(frozen=True)
+class PostMortemHeader:
+    """What a project calls each field in the header of its post-mortems. They
+    are written in its own language, and so may these be."""
+
+    #: The post-mortem's own task.
+    work: str = "work"
+    #: Where the problem came from.
+    came_from: str = "came_from"
+    #: What kind of problem it was.
+    labels: str = "labels"
+
+
+@dataclass(frozen=True)
+class PostMortems:
+    """Where a project keeps its post-mortems, and the labels they use.
+
+    One that `/commit` brings in puts the labels in its header on the tasks its
+    header names. See `tasks.post_mortems`.
+    """
+
+    #: Relative to the project.
+    path: str
+    #: The labels expected there. One that is not among them is put on all the
+    #: same and the log says so; an empty list expects nothing.
+    labels: tuple[str, ...] = ()
+    header: PostMortemHeader = PostMortemHeader()
 
 
 @dataclass(frozen=True)
@@ -333,6 +363,9 @@ class Project:
     #: offered on the card a commit option makes. `None` means no such round
     #: exists here, and `/commit` is unchanged.
     confirmation: Confirmation | None = None
+    #: Where this project's post-mortems are, when `/commit` should put their
+    #: labels on tasks. `None` means it does not look for any.
+    post_mortems: PostMortems | None = None
     #: What `/inspect` runs over the last reply in a chat, by name — `proof:
     #: NOTES/inspections/proof.md`. Each is the project's own file, read relative
     #: to the project and put in front of a model on its own. Empty unless
@@ -406,6 +439,48 @@ def _confirmation_from(project: str, value: Any) -> Confirmation | None:
         inquiry=Path(inquiry).expanduser() if inquiry else None,
         review=Path(review).expanduser() if review else None,
     )
+
+
+def _post_mortems_from(project: str, value: Any) -> PostMortems | None:
+    """`post_mortems:` as a directory, alone or with the labels expected there
+    and what the fields of the header are called."""
+    if value is None:
+        return None
+    body = value if isinstance(value, dict) else {"path": value}
+    if stray := sorted(str(key) for key in body if key not in {"path", "labels", "header"}):
+        raise ValueError(
+            f"Project {project!r}: `post_mortems:` takes path, labels and header, "
+            f"not {', '.join(stray)}."
+        )
+    path = _as_text(body.get("path"))
+    if path is None:
+        raise ValueError(
+            f"Project {project!r}: `post_mortems:` needs the directory they are in — "
+            "`post_mortems: docs/post-mortems`."
+        )
+    if Path(path).is_absolute() or path.startswith("~") or ".." in Path(path).parts:
+        raise ValueError(
+            f"Project {project!r}: `post_mortems:` is a directory inside the project, "
+            f"written relative to it, not {path!r}."
+        )
+    return PostMortems(
+        path=path,
+        labels=_patterns_from(project, "post_mortems: labels", body.get("labels")),
+        header=_post_mortem_header_from(project, body.get("header")),
+    )
+
+
+def _post_mortem_header_from(project: str, value: Any) -> PostMortemHeader:
+    """`post_mortems: header:` as the name of each field; one left out keeps its own."""
+    names = {} if value is None else value
+    known = [one.name for one in fields(PostMortemHeader)]
+    if not isinstance(names, dict) or any(key not in known for key in names):
+        raise ValueError(
+            f"Project {project!r}: `post_mortems: header:` says what each field is called: "
+            f"{', '.join(known)}."
+        )
+    called = {key: _as_text(name) for key, name in names.items()}
+    return PostMortemHeader(**{key: name for key, name in called.items() if name})
 
 
 def _spelled(project: str, body: dict, new: str, old: str, where: str) -> tuple[Any, str | None]:
@@ -1493,6 +1568,7 @@ def projects_from_yaml(text: str) -> list[Project]:
                 label_groups=label_groups,
                 label_work=_as_flag(project, "labels: who_worked", tagged["who_worked"]),
                 confirmation=_confirmation_from(project, body.get("confirmation")),
+                post_mortems=_post_mortems_from(project, body.get("post_mortems")),
                 inspections=inspections,
                 inspection_models=inspection_models,
                 transitions=transitions,

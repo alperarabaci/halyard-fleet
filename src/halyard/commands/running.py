@@ -14,6 +14,7 @@ where the code is.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import logging
 import os
@@ -239,16 +240,48 @@ def _end(process: subprocess.Popen) -> None:
             process.kill()
 
 
-def _drain(stream, into: list[str]) -> None:
+class Output:
+    """What a command has printed, readable while it is still printing."""
+
+    def __init__(self) -> None:
+        #: The whole lines, without what trailed them.
+        self.lines: list[str] = []
+        #: What came after the last of them. A test runner's row of dots is a
+        #: line only once the row is full, which can take minutes.
+        self.unfinished = ""
+        #: When it last printed anything, by `time.monotonic`.
+        self.printed_at: float | None = None
+
+    def add(self, text: str) -> None:
+        if not text:
+            return
+        self.printed_at = time.monotonic()
+        *whole, rest = (self.unfinished + text).split("\n")
+        self.lines.extend(line.rstrip() for line in whole)
+        self.unfinished = rest
+
+    def text(self) -> str:
+        return "\n".join([*self.lines, self.unfinished])
+
+    def tail(self, lines: int) -> str:
+        """The last of it, as a run's result carries it: no blank lines, no colour."""
+        return _tail(self.text(), lines)
+
+
+def _drain(stream, into: Output) -> None:
     """Read a process's output as it appears, on a thread of its own.
 
     Reading has to happen while the process runs, not after: a command that
     fills the pipe buffer and is never read from blocks forever, and `make` with
     a test suite behind it fills it in seconds.
+
+    By what has arrived and not by the line, and a byte that is no text is
+    shown as such: reading ended there would leave the pipe to fill.
     """
+    text = codecs.getincrementaldecoder("utf-8")("replace")
     try:
-        for line in stream:
-            into.append(line.rstrip())
+        while arrived := stream.read1(65536):
+            into.add(text.decode(arrived))
     except (OSError, ValueError):
         return
 
@@ -260,8 +293,12 @@ def run(
     timeout: float = DEFAULT_TIMEOUT,
     on_progress: Callable[[float, str], None] | None = None,
     stop: threading.Event | None = None,
+    output: Output | None = None,
 ) -> Result:
     """Run it in `path`, and say what happened.
+
+    `output`, when given, is where what it prints goes as it prints it, for
+    whoever wants to look in on it from outside this thread.
 
     `stop`, once set, ends it and everything it started — `/stop` from a chat.
 
@@ -286,7 +323,6 @@ def run(
             cwd=str(path),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
             env=environment,
             # A group of its own, so the whole of it can be ended. See `_end`.
             start_new_session=True,
@@ -294,8 +330,8 @@ def run(
     except OSError as refused:
         return Result(ok=False, output=str(refused), seconds=time.monotonic() - started)
 
-    lines: list[str] = []
-    reader = threading.Thread(target=_drain, args=(process.stdout, lines), daemon=True)
+    printed = output if output is not None else Output()
+    reader = threading.Thread(target=_drain, args=(process.stdout, printed), daemon=True)
     reader.start()
 
     said_at = started
@@ -312,7 +348,7 @@ def run(
             )
             return Result(
                 ok=False,
-                output=_tail("\n".join(lines), LINES_WHEN_IT_FAILED),
+                output=printed.tail(LINES_WHEN_IT_FAILED),
                 seconds=now - started,
                 stopped=True,
             )
@@ -325,7 +361,7 @@ def run(
             logger.warning("Command stopped after %.0fs in %s: %s", timeout, path, command)
             return Result(
                 ok=False,
-                output=_tail("\n".join(lines), LINES_WHEN_IT_FAILED)
+                output=printed.tail(LINES_WHEN_IT_FAILED)
                 or f"It printed nothing before its {limit_said(timeout)} limit.",
                 seconds=now - started,
                 timed_out=True,
@@ -333,7 +369,7 @@ def run(
             )
         if on_progress and now - said_at >= PROGRESS_EVERY:
             said_at = now
-            latest = _tail("\n".join(lines), 1)
+            latest = _tail("\n".join(printed.lines), 1)
             if latest:
                 on_progress(now - started, latest)
         time.sleep(POLL_EVERY)
@@ -342,7 +378,7 @@ def run(
     # that cannot finish must not hold the answer hostage.
     reader.join(timeout=2.0)
     seconds = time.monotonic() - started
-    whole = "\n".join(lines)
+    whole = printed.text()
     if process.returncode == 0:
         logger.info("Command finished in %.1fs: %s", seconds, command)
         return Result(

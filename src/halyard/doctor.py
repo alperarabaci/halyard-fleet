@@ -274,12 +274,13 @@ def _forge_tokens(settings, projects, origin_of=None) -> list[str]:
     """The token a project's forge needs, where the project asks for labels and
     it is missing — and the old name for GitLab's, still in use.
 
-    Only a project that asks for labels — `labels: who_worked` writes them,
-    `labels: groups` reads them — is checked: with github.com and gitlab.com
-    both known, every project hosted on either would otherwise warn on every
-    run. `/label` says which token is missing when somebody uses it. The forge
-    is read the way `/label` reads it — the repository's remote, or `forge:` —
-    so a project whose remote names no forge is left alone.
+    Only a project that asks for labels — `labels: who_worked` and
+    `post_mortems:` write them, `labels: groups` reads them — is checked: with
+    github.com and gitlab.com both known, every project hosted on either would
+    otherwise warn on every run. `/label` says which token is missing when
+    somebody uses it. The forge is read the way `/label` reads it — the
+    repository's remote, or `forge:` — so a project whose remote names no forge
+    is left alone.
 
     Warnings, never problems: labels are optional, and every other command
     works without a token. Without these, who_worked writes nothing and says so
@@ -303,6 +304,7 @@ def _forge_tokens(settings, projects, origin_of=None) -> list[str]:
         missing = [
             *(["labels: who_worked writes nothing"] if project.label_work else []),
             *(["labels: groups reads nothing from its tasks"] if project.label_groups else []),
+            *(["post_mortems: labels nothing"] if project.post_mortems else []),
         ]
         if not missing or project.path is None:
             continue
@@ -317,6 +319,20 @@ def _forge_tokens(settings, projects, origin_of=None) -> list[str]:
             f"{tasks.TOKENS[kind]} is not set, so {' and '.join(missing)}"
         )
     return lines
+
+
+def _post_mortems_astray(projects) -> list[str]:
+    """A `post_mortems:` directory that is not there. A warning: the first one
+    may not be written yet, and until then there is nothing to label from."""
+    return [
+        f"{WARN}{project.name}: post_mortems: {project.post_mortems.path} is not a directory "
+        "in the project, so no labels come from there"
+        for project in projects
+        if project.post_mortems is not None
+        and project.path is not None
+        and project.path.is_dir()
+        and not (project.path / project.post_mortems.path).is_dir()
+    ]
 
 
 def _steps_astray(projects) -> list[str]:
@@ -1012,6 +1028,8 @@ def run() -> int:
     if seats and not absent:
         print(f"{OK}every file the configuration names is where it says")
     for line in _older_spellings(described):
+        print(line)
+    for line in _post_mortems_astray(described):
         print(line)
     for line in _steps_astray(described):
         print(line)

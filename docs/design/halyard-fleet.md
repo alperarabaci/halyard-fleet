@@ -99,7 +99,7 @@ All of it in one database on the machine, except where noted.
 | Who worked | each conversation seen on it: agent, role, runtime, when first and last heard from; and, when the project turns it on, a label on the task at the forge, such as `driver:codex` | yes |
 | Commands | each one Fleet ran: its name, `passed`, `failed` or `not run`, exit code, how long, and the step it ran for | yes |
 | Commits | each one Fleet made: revision, the id of its files, branch, whether it was pushed with it | yes |
-| Post-mortems | nothing yet | — |
+| Post-mortems | nothing on the machine; when a commit it makes brings one in, the labels its header names go on the tasks its header names, at the forge | yes, one or several |
 
 Who worked, commands, commits and the work item on tokens are kept since 2026-12-24. `halyard runs
 project#123` shows all of it for one work item.
@@ -114,9 +114,9 @@ The gaps, and what Fleet gains to close them, are in
 ## What the other two may count on
 
 **Beacon** needs nothing from Fleet, at build time or while it runs. What ties a deployment to the
-work is the commit: Beacon reports the revision that is running, and the subject of each commit
-behind it names its work item. Beacon does not need to know that; it needs to report the revision
-exactly.
+work is the commit: Beacon reports the revision that is running and the repository it is from, and
+the subject of each commit behind it names its work item. Beacon does not need to know that; it needs
+to report the two as they are written.
 
 **Cloud** gets what Fleet sends, and only that. Fleet's database is its own: its tables change with
 Fleet and are not an interface, so Cloud does not open them. The records Fleet will send are not
@@ -144,9 +144,9 @@ not do it.
 
 ## To read further
 
-- [README](https://github.com/alperarabaci/halyard-fleet#readme) — what it looks like in use
-- [Architecture](https://github.com/alperarabaci/halyard-fleet/blob/main/docs/architecture.md)
-- [Transitions and inspections](https://github.com/alperarabaci/halyard-fleet/blob/main/docs/transitions.md)
-- [Workflows](https://github.com/alperarabaci/halyard-fleet/blob/main/docs/workflows.md)
-- [Sample 08](https://github.com/alperarabaci/halyard-fleet/tree/main/samples/08-three-agents) — a
+- [README](https://github.com/halyard-fleet/halyard-fleet#readme) — what it looks like in use
+- [Architecture](https://github.com/halyard-fleet/halyard-fleet/blob/main/docs/architecture.md)
+- [Transitions and inspections](https://github.com/halyard-fleet/halyard-fleet/blob/main/docs/transitions.md)
+- [Workflows](https://github.com/halyard-fleet/halyard-fleet/blob/main/docs/workflows.md)
+- [Sample 08](https://github.com/halyard-fleet/halyard-fleet/tree/main/samples/08-three-agents) — a
   whole task, with three agents
