@@ -152,6 +152,17 @@ def outcome(result: Result, not_run: Sequence[int] = ()) -> str:
     return FAILED
 
 
+def why_not_run(result: Result) -> str | None:
+    """Why there is no result, when it was Halyard that saw to it: somebody
+    stopped the command, its time ran out, or it never started. None when it
+    ended by itself, where the exit code is what there is to say."""
+    if result.stopped:
+        return "stopped"
+    if result.timed_out:
+        return "timed out"
+    return "could not start" if result.exit_code is None else None
+
+
 def _tail(text: str, lines: int) -> str:
     plain = _ANSI.sub("", text or "")
     kept = [line.rstrip() for line in plain.splitlines() if line.strip()][-lines:]

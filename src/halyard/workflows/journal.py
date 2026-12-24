@@ -36,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
+from halyard.core.keeping import same_work
 from halyard.workflows.runs import Run
 
 logger = logging.getLogger(__name__)
@@ -255,13 +256,6 @@ def of_work(path: Path, work: str) -> list[Kept]:
         for kept in map(_kept, _read(path, _RUNS + "ORDER BY started_at"))
         if same_work(kept.work, work)
     ]
-
-
-def same_work(work: str, named: str) -> bool:
-    """Whether `named` names `work`: in full, or by its number."""
-    wanted = named.strip()
-    number = wanted.lstrip("#")
-    return work == wanted or bool(number and work.rpartition("#")[2] == number)
 
 
 def named(path: Path, ident: str) -> list[Kept]:

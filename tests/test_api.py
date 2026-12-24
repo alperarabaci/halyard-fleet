@@ -460,6 +460,10 @@ def _one_project(tmp_path: Path, *, label_work: bool):
     }
 
 
+def _listening(app) -> list[str]:
+    return [type(one.__self__).__name__ for one in app.state.registry._listeners]
+
+
 async def test_a_project_that_asked_for_labels_is_listened_for(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
@@ -479,7 +483,7 @@ async def test_a_project_that_asked_for_labels_is_listened_for(
 
     app = module.create_app(settings)
 
-    assert len(app.state.registry._listeners) == 1
+    assert "Attribution" in _listening(app)
     assert "Labelling tasks in alpha-engine" in caplog.text
 
 
@@ -496,7 +500,7 @@ async def test_nothing_listens_where_no_project_asked(tmp_path: Path, monkeypatc
 
     app = module.create_app(settings)
 
-    assert app.state.registry._listeners == []
+    assert "Attribution" not in _listening(app)
 
 
 async def test_asking_without_a_token_says_so_and_writes_nothing(
@@ -513,8 +517,59 @@ async def test_asking_without_a_token_says_so_and_writes_nothing(
 
     app = module.create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
 
-    assert app.state.registry._listeners == []
+    assert "Attribution" not in _listening(app)
     assert "no forge token" in caplog.text
+
+
+async def test_who_was_on_what_is_kept_wherever_a_project_says_where_it_is(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """With labels or without: this writes to nobody's issue tracker."""
+    from halyard.api import app as module
+    from halyard.core.config_file import Project
+
+    monkeypatch.setattr(
+        module, "configured_projects", lambda: _one_project(tmp_path, label_work=False)
+    )
+    app = module.create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
+    assert _listening(app) == ["Presence"]
+
+    nowhere = {"alpha-engine": Project(name="alpha-engine", path=None, seats=[])}
+    monkeypatch.setattr(module, "configured_projects", lambda: nowhere)
+    app = module.create_app(make_settings(tmp_path, ChannelKind.STUB_ALLOW))
+    assert _listening(app) == []
+
+
+async def test_an_approval_leaves_who_asked_and_on_what_work(tmp_path: Path, monkeypatch) -> None:
+    """The whole way: a hook asks, and the database says which work it was for."""
+    import subprocess
+
+    from halyard import work_items
+    from halyard.api import app as module
+    from halyard.core.config_file import Project
+    from halyard.tasks.presence import Presence
+
+    repo = tmp_path / "shop"
+    subprocess.run(["git", "init", "-q", "-b", "361-round-the-fees", str(repo)], check=True)
+    monkeypatch.setattr(
+        module, "configured_projects", lambda: {"shop": Project(name="shop", path=repo, seats=[])}
+    )
+    settings = make_settings(tmp_path, ChannelKind.STUB_ALLOW)
+    app = module.create_app(settings)
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://control-plane") as client,
+    ):
+        body = {**BODY, "command": "touch notes.txt", "cwd": str(repo)}
+        assert (await client.post("/v1/approvals", json=body)).json()["decision"] == "allow"
+        [listener] = [one.__self__ for one in app.state.registry._listeners]
+        assert isinstance(listener, Presence)
+        await listener._looking
+
+    [found] = work_items.about(settings.db_path, "shop#361")
+    assert [stay.session_id for stay in found.stays] == [BODY["session_id"]]
+    assert (found.approvals.asked, found.approvals.allowed) == (1, 1)
 
 
 async def test_labels_are_written_with_each_forge_s_token(tmp_path: Path, monkeypatch) -> None:
@@ -531,7 +586,7 @@ async def test_labels_are_written_with_each_forge_s_token(tmp_path: Path, monkey
 
     app = module.create_app(settings)
 
-    [listening] = app.state.registry._listeners
+    listening, _ = app.state.registry._listeners
     assert listening.__self__._tokens == {"github": "github_pat_x", "gitlab": "glpat-old"}
 
 

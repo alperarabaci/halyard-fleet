@@ -17,6 +17,9 @@ answer from sonnet read 2 tokens of question and wrote 46,103 to the prompt
 cache — Claude Code's own instructions and tools, sent with every new turn.
 Cache writes and reads are kept apart from input for that reason.
 
+**A turn of Halyard's own is in no agent's conversation**, so nothing about it
+can be traced to a piece of work afterwards. It carries its work item itself.
+
 In the same SQLite file as the audit log, in a table of its own. Recording
 never fails the turn it describes, and `halyard usage` reads it back.
 """
@@ -31,6 +34,8 @@ from collections.abc import Sequence
 from dataclasses import astuple, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from halyard.core.keeping import same_work
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +55,8 @@ CREATE TABLE IF NOT EXISTS turn_usage (
     output_tokens      INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
     cache_read_tokens  INTEGER NOT NULL,
-    cost_usd           REAL
+    cost_usd           REAL,
+    work               TEXT
 );
 
 CREATE INDEX IF NOT EXISTS turn_usage_recorded_at_idx ON turn_usage (recorded_at);
@@ -59,8 +65,8 @@ CREATE INDEX IF NOT EXISTS turn_usage_recorded_at_idx ON turn_usage (recorded_at
 _INSERT = """
 INSERT INTO turn_usage
     (recorded_at, runtime, session_id, model, purpose, project,
-     input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cost_usd)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, cost_usd, work)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _TOTALS = """
@@ -91,6 +97,24 @@ class Turn:
     cache_read_tokens: int
     #: At list price, as the runtime works it out. See the module docstring.
     cost_usd: float | None
+    #: The piece of work it was for, as the branch named it when the turn
+    #: began. None for a turn that was for none: a job about Halyard itself, or
+    #: an inspection run again to compare models, which the work did not ask for.
+    work: str | None = None
+
+
+def _upgraded(db: sqlite3.Connection) -> None:
+    """The table as this version writes it, its rows kept. `work` came on
+    2026-12-24, and the turns recorded before then do not say."""
+    db.executescript(_SCHEMA)
+    if "work" in {row[1] for row in db.execute("PRAGMA table_info(turn_usage)")}:
+        return
+    try:
+        db.execute("ALTER TABLE turn_usage ADD COLUMN work TEXT")
+    except sqlite3.OperationalError as error:
+        # Somebody else got here first.
+        if "duplicate column" not in str(error):
+            raise
 
 
 def record(path: Path, turns: Sequence[Turn], *, at: datetime | None = None) -> None:
@@ -101,7 +125,7 @@ def record(path: Path, turns: Sequence[Turn], *, at: datetime | None = None) -> 
     when = (at or datetime.now(UTC)).isoformat()
     try:
         with contextlib.closing(sqlite3.connect(path)) as db:
-            db.executescript(_SCHEMA)
+            _upgraded(db)
             db.executemany(_INSERT, [(when, *astuple(turn)) for turn in turns])
             db.commit()
     except sqlite3.Error:
@@ -115,11 +139,42 @@ def totals(path: Path, since: datetime) -> list[tuple]:
         return []
     try:
         with contextlib.closing(sqlite3.connect(path)) as db:
-            db.executescript(_SCHEMA)
+            _upgraded(db)
             return db.execute(_TOTALS, (since.isoformat(),)).fetchall()
     except sqlite3.Error:
         logger.warning("Could not read what turns used from %s", path, exc_info=True)
         return []
+
+
+@dataclass(frozen=True)
+class OnWork:
+    """What Halyard's own turns for one purpose used on one piece of work."""
+
+    project: str
+    work: str
+    purpose: str
+    turns: int
+    output_tokens: int
+
+
+def of_work(path: Path, named: str) -> list[OnWork]:
+    """Halyard's own turns on one piece of work, by what each was for, the ones
+    that wrote most first — named as `keeping.same_work` takes it."""
+    if not path.is_file():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            _upgraded(db)
+            rows = db.execute(
+                "SELECT COALESCE(project, ''), work, COALESCE(purpose, '?'), "
+                "COUNT(DISTINCT COALESCE(session_id, sequence)), SUM(output_tokens) "
+                "FROM turn_usage WHERE work IS NOT NULL "
+                "GROUP BY project, work, purpose ORDER BY SUM(output_tokens) DESC"
+            ).fetchall()
+    except sqlite3.Error:
+        logger.warning("Could not read what turns used from %s", path, exc_info=True)
+        return []
+    return [OnWork(*row) for row in rows if same_work(row[1], named)]
 
 
 def report(path: Path, *, days: int = DEFAULT_DAYS, now: datetime | None = None) -> str:

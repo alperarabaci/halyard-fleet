@@ -362,25 +362,27 @@ async def test_every_step_s_tokens_are_one_row_under_the_caller_s_id(
         "look",
         session_id="the-callers-id",
         model="zai-coding-plan/glm-5.3",
-        purpose="inspect proof · repeat",
+        purpose="inspect proof",
         project="alpha-engine",
+        work="alpha-engine#361",
     )
 
     with sqlite3.connect(database) as db:
         [row] = db.execute(
             "SELECT runtime, session_id, model, purpose, project, input_tokens, output_tokens, "
-            "cache_write_tokens, cache_read_tokens FROM turn_usage"
+            "cache_write_tokens, cache_read_tokens, work FROM turn_usage"
         ).fetchall()
     assert row == (
         "opencode",
         "the-callers-id",
         "zai-coding-plan/glm-5.3",
-        "inspect proof · repeat",
+        "inspect proof",
         "alpha-engine",
         148,
         41,
         0,
         68992,
+        "alpha-engine#361",
     )
 
 

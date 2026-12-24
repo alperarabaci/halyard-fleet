@@ -211,16 +211,32 @@ def test_a_diff_too_large_to_send_is_cut_and_says_so(repo: Path) -> None:
     assert "cut short" in commits.prompt(work)
 
 
-def test_the_prompt_tells_the_model_not_to_write_the_reference(repo: Path) -> None:
-    """Otherwise it writes it too, and the line arrives with it twice."""
+def test_the_prompt_never_mentions_the_reference(repo: Path) -> None:
+    """Halyard puts it in front. Told not to write one under examples that all
+    began with one, a model argued it out where the subject goes, and that was
+    committed."""
     stage(repo, "loader.py", "x = 1\n")
 
-    asked = commits.prompt(commits.read(repo, "alpha-engine"))
+    work = commits.read(repo, "alpha-engine")
+    asked = commits.prompt(work)
 
-    assert "Do NOT write the issue reference" in asked
-    assert "alpha-engine#281" in asked
-    assert "alpha-engine#279 p2" in asked  # the house style, shown not described
+    assert work.reference == "alpha-engine#281"
+    assert "alpha-engine#279 p2" in work.style
+    assert "alpha-engine#" not in asked and "reference" not in asked
+    assert "\n  p2\n" in asked  # the house style, shown not described
     assert "loader.py" in asked
+
+
+def test_only_this_projects_references_come_off_the_examples() -> None:
+    work = commits.Uncommitted(
+        branch="12-fees",
+        reference="shop#12",
+        style=("shop#9: round fees", "Shop#8 fix it", "shop#7", "Drop shop#6 for good", "app#5 go"),
+    )
+
+    shown = commits.prompt(work).partition("whether they name a scope:\n")[2].splitlines()[:4]
+
+    assert shown == ["  round fees", "  fix it", "  Drop shop#6 for good", "  app#5 go"]
 
 
 def test_a_prompt_without_a_reference_does_not_mention_one(repo: Path) -> None:
@@ -230,6 +246,200 @@ def test_a_prompt_without_a_reference_does_not_mention_one(repo: Path) -> None:
     asked = commits.prompt(commits.read(repo, "halyard-fleet"))
 
     assert "issue reference" not in asked
+
+
+# --- a branch that has parted from origin -----------------------------------
+
+BRANCH = "281-power-gen-minor-fixes"
+
+
+@pytest.fixture
+def pushed(tmp_path: Path, repo: Path) -> Path:
+    """The same repository, with its branch on an origin."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "-u", "origin", BRANCH)
+    return repo
+
+
+def elsewhere(tmp_path: Path, name: str, text: str = "theirs\n") -> None:
+    """Another machine pushing one commit to the same branch."""
+    other = tmp_path / f"elsewhere-{name}"
+    subprocess.run(
+        ["git", "clone", "-q", "-b", BRANCH, str(tmp_path / "origin.git"), str(other)], check=True
+    )
+    git(other, "config", "user.email", "o@example.com")
+    git(other, "config", "user.name", "Other")
+    (other / name).write_text(text)
+    git(other, "add", ".")
+    git(other, "commit", "-qm", f"alpha-engine#281 {name}")
+    git(other, "push", "-q", "origin", BRANCH)
+
+
+def at_the_desk(command: str) -> subprocess.CompletedProcess[str]:
+    """The command as somebody pastes it, from wherever they are."""
+    return subprocess.run(command, shell=True, capture_output=True, text=True, check=False)
+
+
+def on_origin(repo: Path) -> list[str]:
+    git(repo, "fetch", "-q", "origin")
+    return git(repo, "log", "--format=%s", f"origin/{BRANCH}").splitlines()
+
+
+def test_a_commit_amended_after_it_was_pushed_is_said_before_the_next_one(pushed: Path) -> None:
+    """What happened: an amend, a commit on top, a refused push, git's advice to
+    pull, and the old commit back in conflict with its own replacement."""
+    old = git(pushed, "rev-parse", "HEAD").strip()
+    git(pushed, "commit", "-q", "--amend", "-m", "alpha-engine#279 a better name")
+    wrote(pushed, "loader.py", "x = 1\n")
+
+    work = commits.read(pushed, "alpha-engine")
+
+    assert "changed here after it was pushed" in work.blocked
+    assert "alpha-engine#279 p2" in work.blocked and "Do not pull" in work.blocked
+    assert f"--force-with-lease={BRANCH}:{old} " in work.command
+    assert at_the_desk(work.command).returncode == 0
+    assert on_origin(pushed) == ["alpha-engine#279 a better name"]
+    again = commits.read(pushed, "alpha-engine")
+    assert again.blocked is None and [c.path for c in again.changes] == ["loader.py"]
+
+
+def test_a_commit_taken_back_after_it_was_pushed_is_said_too(pushed: Path) -> None:
+    stage(pushed, "loader.py", "x = 1\n")
+    git(pushed, "commit", "-qm", "alpha-engine#281 loader")
+    git(pushed, "push", "-q", "origin", BRANCH)
+    git(pushed, "reset", "-q", "--soft", "HEAD~1")
+
+    work = commits.read(pushed, "alpha-engine")
+
+    assert "changed here after it was pushed" in work.blocked
+    assert "alpha-engine#281 loader" in work.blocked and "279" not in work.blocked
+
+
+def test_what_arrives_after_the_answer_is_not_thrown_away(tmp_path: Path, pushed: Path) -> None:
+    """The command may replace the commit it was written about and no other,
+    even once a fetch has told this repository about the newer one."""
+    git(pushed, "commit", "-q", "--amend", "-m", "alpha-engine#279 a better name")
+    wrote(pushed, "loader.py", "x = 1\n")
+    work = commits.read(pushed, "alpha-engine")
+
+    elsewhere(tmp_path, "late.py")
+    git(pushed, "fetch", "-q", "origin")
+
+    assert at_the_desk(work.command).returncode != 0
+    assert "alpha-engine#281 late.py" in on_origin(pushed)
+
+
+def test_commits_from_another_machine_are_brought_in_not_replaced(
+    tmp_path: Path, pushed: Path
+) -> None:
+    elsewhere(tmp_path, "theirs.py")
+    git(pushed, "fetch", "-q", "origin")
+    wrote(pushed, "loader.py", "x = 1\n")
+    (pushed / "seed.txt").write_text("a\nb\n")
+
+    work = commits.read(pushed, "alpha-engine")
+
+    assert "never here" in work.blocked and "alpha-engine#281 theirs.py" in work.blocked
+    assert "force" not in work.command
+    assert at_the_desk(work.command).returncode == 0
+    again = commits.read(pushed, "alpha-engine")
+    assert again.blocked is None
+    assert {c.path for c in again.changes} == {"loader.py", "seed.txt"}
+    assert (pushed / "theirs.py").exists()
+
+
+def test_a_push_refused_for_a_commit_nobody_had_fetched_says_so(
+    tmp_path: Path, pushed: Path
+) -> None:
+    elsewhere(tmp_path, "theirs.py")
+    wrote(pushed, "loader.py", "x = 1\n")
+    assert commits.read(pushed, "alpha-engine").blocked is None
+    commits.commit(pushed, "alpha-engine#281 loader")
+
+    with pytest.raises(commits.GitError) as refused:
+        commits.push(pushed, BRANCH)
+
+    assert "never here" in str(refused.value) and "hint" not in str(refused.value)
+    assert at_the_desk(refused.value.command).returncode == 0
+    assert on_origin(pushed)[:2] == ["alpha-engine#281 loader", "alpha-engine#281 theirs.py"]
+
+
+def test_a_push_refused_after_an_amend_says_not_to_pull(pushed: Path) -> None:
+    git(pushed, "commit", "-q", "--amend", "-m", "alpha-engine#279 a better name")
+
+    with pytest.raises(commits.GitError, match="Do not pull") as refused:
+        commits.push(pushed, BRANCH)
+
+    assert at_the_desk(refused.value.command).returncode == 0
+    assert on_origin(pushed) == ["alpha-engine#279 a better name"]
+
+
+def test_a_push_origin_declines_gives_its_reason_not_the_advice(
+    tmp_path: Path, pushed: Path
+) -> None:
+    hook = tmp_path / "origin.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    stage(pushed, "loader.py", "x = 1\n")
+    commits.commit(pushed, "alpha-engine#281 loader")
+
+    with pytest.raises(commits.GitError, match="pre-receive hook declined") as refused:
+        commits.push(pushed, BRANCH)
+
+    assert refused.value.command is None
+
+
+def test_a_push_with_nowhere_to_go_names_what_is_missing(repo: Path) -> None:
+    """Git's last line there is "and the repository exists."."""
+    with pytest.raises(commits.GitError, match="fatal: 'origin' does not appear"):
+        commits.push(repo, BRANCH)
+
+
+def test_the_usual_commit_does_not_ask_origin_anything(pushed: Path) -> None:
+    """A phone waits for this, and a branch that is only ahead has nothing to ask."""
+    stage(pushed, "loader.py", "x = 1\n")
+    git(pushed, "commit", "-qm", "alpha-engine#281 loader")
+    wrote(pushed, "more.py", "x = 1\n")
+    asked: list[str] = []
+
+    def run(arguments, **options):
+        asked.append(arguments[3])
+        return subprocess.run(arguments, **options)
+
+    assert commits.read(pushed, "alpha-engine", run=run).blocked is None
+    assert not {"ls-remote", "fetch"} & set(asked)
+
+
+def test_a_branch_gone_from_origin_can_be_committed_to(pushed: Path) -> None:
+    """Merged and deleted there, and remembered here until somebody prunes."""
+    git(pushed, "commit", "-q", "--amend", "-m", "alpha-engine#279 a better name")
+    git(pushed / ".." / "origin.git", "update-ref", "-d", f"refs/heads/{BRANCH}")
+    wrote(pushed, "loader.py", "x = 1\n")
+
+    assert commits.read(pushed, "alpha-engine").blocked is None
+
+
+def test_an_origin_out_of_reach_is_taken_as_last_seen(tmp_path: Path, pushed: Path) -> None:
+    git(pushed, "commit", "-q", "--amend", "-m", "alpha-engine#279 a better name")
+    (tmp_path / "origin.git").rename(tmp_path / "unplugged.git")
+    wrote(pushed, "loader.py", "x = 1\n")
+
+    assert "Do not pull" in commits.read(pushed, "alpha-engine").blocked
+
+
+def test_a_long_way_apart_names_a_few_and_counts_the_rest(pushed: Path) -> None:
+    for n in range(8):
+        git(pushed, "commit", "-q", "--allow-empty", "-m", f"step {n}")
+    git(pushed, "push", "-q", "origin", BRANCH)
+    git(pushed, "reset", "-q", "--hard", "HEAD~8")
+    wrote(pushed, "loader.py", "x = 1\n")
+
+    said = commits.read(pushed, "alpha-engine").blocked
+
+    assert "step 7" in said and "step 3" in said and "step 2" not in said
+    assert "and 3 more" in said
 
 
 # --- turning what the model said into a message ----------------------------
@@ -250,6 +460,31 @@ def test_a_model_that_wrote_the_reference_anyway_does_not_get_two() -> None:
 def test_a_fenced_or_padded_answer_is_taken_apart() -> None:
     assert commits.assemble("p#1", "```\nthe subject\n```") == "p#1 the subject"
     assert commits.assemble("p#1", '  "the subject"  ') == 'p#1 "the subject"'
+
+
+def test_thinking_out_loud_above_the_subject_is_not_committed() -> None:
+    """The first line used to be taken, and a model that weighed its
+    instructions first had that sentence committed as the subject."""
+    said = (
+        "shop#12 is in the subject, and it should not be... wait, it is added automatically.\n"
+        "\n"
+        "Round fees to the cent\n"
+        "---\n"
+        "- Fees were cut, not rounded\n"
+    )
+
+    assert commits.assemble("shop#12", said) == "shop#12 Round fees to the cent"
+    assert commits.summary_of(said) == ("Fees were cut, not rounded",)
+
+
+def test_a_fence_or_a_flag_beside_the_subject_is_not_the_subject() -> None:
+    assert commits.assemble("p#1", "```\nthe subject\n```\n---\n- why") == "p#1 the subject"
+    assert commits.assemble("p#1", "\u26a0 look\nthe subject\n---\n- why") == "p#1 the subject"
+    assert commits.assemble("p#1", "\u26a0 look\n---\n- why") == "p#1"
+
+
+def test_without_the_marker_the_first_line_is_the_subject() -> None:
+    assert commits.assemble("p#1", "the subject\n\nsome more about it") == "p#1 the subject"
 
 
 def test_a_model_that_said_nothing_leaves_the_reference_standing() -> None:

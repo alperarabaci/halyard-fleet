@@ -43,6 +43,7 @@ from pathlib import Path
 from halyard.core import last_said
 from halyard.core.seats import Seat, for_session
 from halyard.core.transcripts import find_transcript, watching_for
+from halyard.tasks.branches import work_at
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +355,8 @@ class Recorder:
             conversation = conversation_tail(transcript)
             if not conversation:
                 return False
+            path = in_project(seat, self._projects)
+            work = await asyncio.to_thread(work_at, path, seat.project) if path else None
             record = await asyncio.wait_for(
                 runner.ask(
                     self._prompt(instructions, conversation),
@@ -361,6 +364,7 @@ class Recorder:
                     effort=self._effort,
                     purpose="compaction record",
                     project=seat.project,
+                    work=work,
                 ),
                 timeout=RECORD_TIMEOUT_SECONDS,
             )

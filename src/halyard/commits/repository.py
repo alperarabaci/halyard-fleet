@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -88,6 +89,9 @@ _NOT_WORTH_READING = ("uv.lock", "package-lock.json", "yarn.lock", "poetry.lock"
 #: Git's own mark for a file it has never seen.
 UNTRACKED = "?"
 
+#: How many of origin's commits to name when a branch has parted from it.
+PARTED_SHOWN = 5
+
 #: How many files `described` names on each side, tracked and untracked. A
 #: change across thousands of files is not read file by file, and the line git
 #: ends its summary with says how big it is.
@@ -113,7 +117,14 @@ Run = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
 class GitError(RuntimeError):
-    """git refused, and its own words are the best explanation available."""
+    """git refused, and its own words are the best explanation available.
+
+    `command` is what puts it right at the desk, where that is known.
+    """
+
+    def __init__(self, said: str, *, command: str | None = None) -> None:
+        super().__init__(said)
+        self.command = command
 
 
 @dataclass(frozen=True)
@@ -137,6 +148,7 @@ class Uncommitted:
     `blocked` is the whole safety story in one field: when it is set, nothing
     downstream may proceed and its text is what the phone is told. A detached
     head, a half-finished merge, a clean tree — all arrive the same way.
+    `command` goes with it when one command at the desk would put it right.
     """
 
     branch: str = ""
@@ -148,6 +160,7 @@ class Uncommitted:
     truncated: bool = False
     style: tuple[str, ...] = field(default=())
     blocked: str | None = None
+    command: str | None = None
 
     @property
     def insertions(self) -> int:
@@ -222,6 +235,100 @@ def _in_progress(path: Path, *, run: Run | None = None) -> str | None:
         if (git_dir / marker).exists():
             return what
     return None
+
+
+@dataclass(frozen=True)
+class Parted:
+    """Origin's copy of a branch has commits the branch here does not, so a
+    push is refused: why, and the command that brings the two together."""
+
+    why: str
+    command: str
+
+
+def _lacks(path: Path, theirs: str, *, run: Run | None = None) -> list[str]:
+    """The commits `theirs` has and the branch here does not, newest first, a
+    line each. Nothing when git does not know `theirs` at all."""
+    try:
+        return _run(path, "log", "--format=%h %s", f"HEAD..{theirs}", "--", run=run).splitlines()
+    except GitError:
+        return []
+
+
+def _on_origin(path: Path, branch: str, *, run: Run | None = None) -> str | None:
+    """The commit origin's copy of this branch is at, or None when it has none.
+
+    Asked, because what this repository remembers is from the last fetch: the
+    branch may have moved since, or be gone. What it remembers stands when
+    origin cannot be reached.
+    """
+    known = f"refs/remotes/origin/{branch}"
+    try:
+        listed = _run(path, "ls-remote", "origin", f"refs/heads/{branch}", run=run).split()
+        if not listed:
+            return None
+        if not _knows(path, listed[0], run=run):
+            _run(path, "fetch", "--quiet", "origin", f"refs/heads/{branch}", run=run)
+        return listed[0]
+    except (GitError, subprocess.TimeoutExpired):
+        return known if _knows(path, known, run=run) else None
+
+
+def _knows(path: Path, commit: str, *, run: Run | None = None) -> bool:
+    try:
+        _run(path, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", run=run)
+    except GitError:
+        return False
+    return True
+
+
+def parted(path: Path, branch: str, *, run: Run | None = None) -> Parted | None:
+    """Why this branch cannot be pushed as it is, or None when it can.
+
+    Two different things look the same to git, which refuses both with advice
+    to pull. Measured on the evening this was written: a commit amended after
+    it had been pushed, a refused push, a pull as advised — and the old commit
+    came back to conflict with its own replacement.
+
+    So the two are told apart by whether this branch ever stood where origin's
+    copy does. It did: its commits were replaced or taken out here, by an amend,
+    a rebase or a reset, and pulling would undo that. It did not: they came from
+    somewhere else, and have to be brought in.
+
+    Neither is done from here. Replacing what is on origin throws commits away,
+    and bringing them in can stop in the middle; both want somebody at a desk.
+    The command that replaces names the exact commit it may replace, so one that
+    arrives in the meantime makes git refuse rather than be lost.
+    """
+    theirs = _on_origin(path, branch, run=run)
+    if theirs is None or not (missing := _lacks(path, theirs, run=run)):
+        return None
+    theirs = _run(path, "rev-parse", theirs, run=run).strip()
+    try:
+        stood = _run(path, "reflog", "show", "--format=%H", f"refs/heads/{branch}", "--", run=run)
+    except GitError:
+        stood = ""
+
+    shown = [f"• {line}" for line in missing[:PARTED_SHOWN]]
+    if len(missing) > PARTED_SHOWN:
+        shown.append(f"…and {len(missing) - PARTED_SHOWN} more")
+    listed = "\n".join(shown)
+    git, name = f"git -C {shlex.quote(str(path))}", shlex.quote(branch)
+    if theirs in stood.split():
+        return Parted(
+            why=f"{branch} was changed here after it was pushed, by an amend, a rebase or a "
+            f"reset. origin still has what this branch dropped:\n{listed}\n\n"
+            "A push is refused while it does. Do not pull: that brings the dropped commits "
+            "back to conflict with what replaced them. The command below puts the branch on "
+            "origin as it is here, without them.",
+            command=f"{git} push --force-with-lease={name}:{theirs} origin {name}",
+        )
+    return Parted(
+        why=f"origin has commits on {branch} that were never here:\n{listed}\n\n"
+        "A push is refused until this branch has them too. The command below brings them in "
+        "under your own commits, keeps what is not committed yet, and pushes.",
+        command=f"{git} pull --rebase --autostash origin {name} && {git} push origin {name}",
+    )
 
 
 def _status(path: Path, *, run: Run | None = None) -> list[tuple[str, str]]:
@@ -360,6 +467,19 @@ def read(path: Path, project: str, *, run: Run | None = None) -> Uncommitted:
                 blocked="Nothing has changed on this branch. There is nothing to commit.",
             )
 
+        # Before the commit rather than at the push: one more commit on a branch
+        # origin will refuse is one more to untangle. Origin itself is asked only
+        # when what is remembered of it says so, which costs the usual commit
+        # one `git log`.
+        if _lacks(path, f"refs/remotes/origin/{branch}", run=run) and (
+            apart := parted(path, branch, run=run)
+        ):
+            return Uncommitted(
+                branch=branch,
+                blocked=f"{apart.why}\n\nRun it at the desk, then /commit again:",
+                command=apart.command,
+            )
+
         diff, truncated = _diff(path, changes, run=run)
         style = tuple(
             line.strip()
@@ -447,14 +567,16 @@ SYSTEM = (
 def prompt(work: Uncommitted, inquiry: str = "") -> str:
     """What to ask a model for.
 
-    It is asked for the description only, and told the reference will be put in
-    front of it — a model that writes the number too produces
-    `alpha-engine#281 alpha-engine#281 …`, which is the obvious failure and was
-    worth one sentence to prevent.
+    It is asked for the description only: the reference is put in front of it by
+    `assemble`, and nothing here mentions one. It used to be told not to write
+    the number, under twenty examples that all began with one, and a model
+    weighed the two out loud where the subject goes — "…wait, the instruction
+    says the reference is added automatically" — which was then committed.
 
-    The house style is shown rather than described. alpha-engine writes
-    `alpha-engine#281 short thing` and this repository writes prose; neither is
-    hard-coded anywhere, and a project that changes its mind changes its own log.
+    The house style is shown rather than described, without the references for
+    the same reason. One project writes `shop#281 short thing` and this
+    repository writes prose; neither is hard-coded anywhere, and a project that
+    changes its mind changes its own log.
     """
     flagging = (
         [
@@ -481,14 +603,8 @@ def prompt(work: Uncommitted, inquiry: str = "") -> str:
         "sentences about the work, not a list of filenames, which are already "
         "on screen.",
     ]
-    if work.reference:
-        parts += [
-            "",
-            f"Do NOT write the issue reference — `{work.reference}` is added in front of "
-            "your line automatically. Write only what comes after it.",
-        ]
-    if work.style:
-        shown = "\n".join(f"  {s}" for s in work.style)
+    if style := _without_references(work.style, work.reference):
+        shown = "\n".join(f"  {s}" for s in style)
         parts += [
             "",
             "Recent subjects from this repository. Match how they are written — "
@@ -507,6 +623,15 @@ def prompt(work: Uncommitted, inquiry: str = "") -> str:
         # about a judgement that is deliberately not ours.
         parts += ["", "---", "", inquiry.strip()]
     return "\n".join(parts)
+
+
+def _without_references(style: Sequence[str], reference: str | None) -> list[str]:
+    """Past subjects as the model is to write one: without the `shop#281` in
+    front. One that was nothing but its reference shows no style, and is left out."""
+    if not reference:
+        return list(style)
+    ours = re.compile(rf"^{re.escape(reference.rpartition('#')[0])}#\d+\b[\s:]*", re.IGNORECASE)
+    return [left for line in style if (left := ours.sub("", line))]
 
 
 def summary_of(said: str) -> tuple[str, ...]:
@@ -531,21 +656,25 @@ def summary_of(said: str) -> tuple[str, ...]:
 def assemble(reference: str | None, said: str) -> str:
     """The model's line, made into the message that is actually committed.
 
-    Tolerant of the model doing what it was asked not to: a line that already
+    Tolerant of the model doing what it was not asked to: a line that already
     opens with the reference is not given a second one.
+
+    The subject is the line right above the `---`, which is where it was asked
+    for. A model that thinks out loud first does it above that, and taking the
+    first line committed the thinking. Without a `---` there is no telling, and
+    the first line stands.
     """
-    line = (said or "").partition("---")[0].strip().strip("`").strip()
-    # Models reach for a code fence even when told not to; take the first line
-    # that is not one rather than committing "```". A flag line is skipped for a
-    # different reason: it is a question, not a description, and committing it
-    # would be committing the doubt instead of raising it.
-    for candidate in line.splitlines():
-        candidate = candidate.strip().strip("`").strip()
-        if candidate and not candidate.startswith(FLAG):
-            line = candidate
-            break
-    else:
-        line = ""
+    above, marker, _ = (said or "").partition("---")
+    # Models reach for a code fence even when told not to, and "```" is not a
+    # subject. A flag line is skipped for a different reason: it is a question,
+    # not a description, and committing it would be committing the doubt instead
+    # of raising it.
+    lines = [
+        line
+        for one in above.splitlines()
+        if (line := one.strip().strip("`").strip()) and not line.startswith(FLAG)
+    ]
+    line = lines[-1 if marker else 0] if lines else ""
     if not reference:
         return line
     if line.lower().startswith(reference.lower()):
@@ -567,6 +696,18 @@ def commit(path: Path, message: str, *, run: Run | None = None) -> str:
     return _run(path, "rev-parse", "--short", "HEAD", run=run).strip()
 
 
+def identified(path: Path, revision: str, *, run: Run | None = None) -> tuple[str, str | None]:
+    """A commit's id in full, and the id of the tree under it — or what was
+    given, and None, when git does not say. Never raises: this is for a record
+    of a commit already made."""
+    try:
+        said = _run(path, "rev-parse", f"{revision}^{{commit}}", f"{revision}^{{tree}}", run=run)
+        whole, tree = said.split()
+    except (GitError, OSError, subprocess.SubprocessError, ValueError):
+        return revision, None
+    return whole, tree
+
+
 def push(path: Path, branch: str, *, run: Run | None = None) -> str:
     """Send the branch to `origin`, and say where it landed.
 
@@ -576,8 +717,8 @@ def push(path: Path, branch: str, *, run: Run | None = None) -> str:
     the difference between working and "no upstream configured" where it is not.
 
     Never `--force`, and nothing here takes an argument that could become one.
-    A rejected push is a real answer: somebody else moved the branch, and that
-    is not a thing to resolve from a phone.
+    A rejected push is a real answer, and not a thing to resolve from a phone:
+    `parted` says what happened and what to run at the desk.
     """
     runner = run or subprocess.run
     done = runner(
@@ -589,7 +730,11 @@ def push(path: Path, branch: str, *, run: Run | None = None) -> str:
         env=_environment(),
     )
     if done.returncode != 0:
-        said = (done.stderr or done.stdout or "").strip().splitlines()
-        # git writes the useful part of a rejection last, after the advice.
-        raise GitError(said[-1] if said else "git push failed")
+        if (apart := parted(path, branch, run=run)) is not None:
+            raise GitError(f"{apart.why}\n\nRun it at the desk:", command=apart.command)
+        # What git ends with is advice — "hint: See the 'Note about
+        # fast-forwards'…" — and the reason is on the line it marks.
+        said = [line.strip() for line in (done.stderr or done.stdout or "").splitlines()]
+        marked = [line for line in said if line.startswith(("!", "fatal:"))]
+        raise GitError((marked or [line for line in said if line] or ["git push failed"])[0])
     return f"origin/{branch}"

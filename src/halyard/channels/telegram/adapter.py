@@ -45,8 +45,10 @@ from halyard.channels.telegram.shelf import Kept, Shelf
 from halyard.channels.telegram.step_status import StepStatus
 from halyard.commands import catalogue as commands_offered
 from halyard.commands import inputs as command_inputs
+from halyard.commands import journal as commands_journal
 from halyard.commands import labels as command_labels
 from halyard.commands import running as commands_running
+from halyard.commits import journal as commits_journal
 from halyard.core import last_agents, last_said, transcripts
 from halyard.core import prompts as configured_prompts
 from halyard.core.approvals import (
@@ -88,7 +90,7 @@ from halyard.core.said_by_a_process import the_useful_end
 from halyard.core.seats import Seat, find, for_chat, for_project, for_session
 from halyard.core.seats import _default_runtime as default_runtime
 from halyard.core.transcripts import watching_for
-from halyard.tasks.branches import current as current_branch
+from halyard.tasks.branches import work_at, work_of
 from halyard.transitions import rounds
 
 logger = logging.getLogger(__name__)
@@ -859,6 +861,8 @@ class _Inspecting:
                 registry.mark_own(ident, label)
 
         own(session)
+        found = self._channel._repositories.get(self._project or "")
+        work = await self._channel._work_item(found) if found is not None else None
         calls = Calls()
         running = _Inspection(
             label,
@@ -875,6 +879,7 @@ class _Inspecting:
                     session_id=session,
                     purpose=f"inspect {name}" if name else "inspect",
                     project=self._project,
+                    work=work,
                     effort=effort,
                     started=own,
                     calls=calls,
@@ -1007,6 +1012,7 @@ class _Running:
         thread_id: int | None,
         project: str = "",
         status: StepStatus | None = None,
+        ran_for: commands_journal.RanFor | None = None,
     ) -> None:
         self._channel = channel
         self._project = project
@@ -1017,6 +1023,9 @@ class _Running:
         #: is getting on is said there — its time even when it prints nothing —
         #: rather than in a message of its own every 45 seconds.
         self._status = status
+        #: The transition, the step or the commit option its commands are for,
+        #: kept with how each one ended.
+        self._ran_for = ran_for
 
     async def run(self, command: commands_offered.Command) -> commands_running.Result:
         loop = asyncio.get_running_loop()
@@ -1045,8 +1054,9 @@ class _Running:
 
         return await self._channel._command_run(
             self._project,
-            command.line,
+            command,
             self._path,
+            ran_for=self._ran_for,
             timeout=self._channel._limit_for(self._project, command.name),
             on_progress=progress,
         )
@@ -2863,29 +2873,64 @@ class TelegramChannel:
             self._working.pop(project, None)
 
     async def _command_run(
-        self, project: str, line: str, path: Path, **more
+        self,
+        project: str,
+        command: commands_offered.Command,
+        path: Path,
+        *,
+        ran_for: commands_journal.RanFor | None = None,
+        **more,
     ) -> commands_running.Result:
         """Run a project command where `/stop`, in that project's chats, can end it.
 
         Cancelled while it runs — a workflow's step called back — it is ended
         the same way, and waited for: nothing started next finds it still
         going in the same directory.
+
+        The one place a project's command is run, so the one place how it ended
+        is kept — see `halyard.commands.journal`.
         """
         stop = threading.Event()
         self._stops[project] = stop
-        running = asyncio.ensure_future(
-            asyncio.to_thread(partial(commands_running.run, line, path, stop=stop, **more))
-        )
+        at, work, result = self._clock(), None, None
         try:
-            return await asyncio.shield(running)
-        except asyncio.CancelledError:
-            stop.set()
-            with contextlib.suppress(Exception):
-                await running
-            raise
+            if self._database is not None:
+                # Before it starts: a command may well be what leaves the branch.
+                work = await asyncio.to_thread(work_at, path, project)
+            running = asyncio.ensure_future(
+                asyncio.to_thread(
+                    partial(commands_running.run, command.line, path, stop=stop, **more)
+                )
+            )
+            try:
+                result = await asyncio.shield(running)
+            except asyncio.CancelledError:
+                stop.set()
+                with contextlib.suppress(Exception):
+                    result = await running
+                raise
+            return result
         finally:
             if self._stops.get(project) is stop:
                 del self._stops[project]
+            if result is not None and self._database is not None:
+                found = self._repositories.get(project)
+                self._detach(
+                    asyncio.to_thread(
+                        partial(
+                            commands_journal.record,
+                            self._database,
+                            result,
+                            at=at,
+                            project=project,
+                            work=work,
+                            command=command.name,
+                            not_run=found.commands_not_run.get(command.name, ()) if found else (),
+                            ran_for=ran_for,
+                        )
+                    ),
+                    f"keep how {command.name} ended",
+                )
 
     def _limit_for(self, project: str, command: str) -> float:
         """How long one of a project's commands may run: its own `timeout:`, or
@@ -2911,7 +2956,7 @@ class TelegramChannel:
         could not be started at all."""
         try:
             result = await self._command_run(
-                project, command.line, path, timeout=self._limit_for(project, command.name)
+                project, command, path, timeout=self._limit_for(project, command.name)
             )
         except Exception:
             logger.warning("A command from Telegram could not be run", exc_info=True)
@@ -2984,10 +3029,11 @@ class TelegramChannel:
         return self._said_path.parent / "projects" / safe / filename
 
     async def _work_item(self, found: Project) -> str | None:
-        """What rounds and runs are counted against — see `rounds.work_of`."""
+        """What rounds and runs are counted against, and everything kept is
+        filed under — see `branches.work_of`."""
         if found.path is None:
             return None
-        return rounds.work_of(await asyncio.to_thread(current_branch, found.path), found.name)
+        return await asyncio.to_thread(work_at, found.path, found.name)
 
     def _repository_for(self, chat_id: str) -> Project | None:
         """The project this chat is about, and where its code is.
@@ -3046,10 +3092,11 @@ class TelegramChannel:
         chosen = self._commit_model.over(self._default_model)
         runner = self._one_shot_for(chosen.model)
         said = None
+        project = self._project_name_for(chat_id)
         if runner is not None:
             logger.info(
                 "Commit message for %s: model %s, effort %s",
-                self._project_name_for(chat_id),
+                project,
                 chosen.model,
                 chosen.effort or "runtime default",
             )
@@ -3060,7 +3107,8 @@ class TelegramChannel:
                         model=chosen.model,
                         effort=chosen.effort,
                         purpose="commit message",
-                        project=self._project_name_for(chat_id),
+                        project=project,
+                        work=work_of(work.branch, project) if project else None,
                         system=commits.SYSTEM,
                     ),
                     timeout=MESSAGE_TIMEOUT_SECONDS,
@@ -3169,7 +3217,10 @@ class TelegramChannel:
             "commit %s: read the working tree in %.1fs", project, time.monotonic() - reading
         )
         if work.blocked:
-            await self._say(f"\U0001f6ab {html.escape(work.blocked)}", chat_id, thread_id)
+            said = f"\U0001f6ab {html.escape(work.blocked)}"
+            if work.command:
+                said += f"\n<pre>{html.escape(work.command)}</pre>"
+            await self._say(said, chat_id, thread_id)
             return
 
         checks: tuple[str, ...] = ()
@@ -3319,7 +3370,14 @@ class TelegramChannel:
                 option.commands,
                 lines=lines.lines,
                 not_run=found.commands_not_run,
-                runner=_Running(self, found.path, chat_id, thread_id, found.name),
+                runner=_Running(
+                    self,
+                    found.path,
+                    chat_id,
+                    thread_id,
+                    found.name,
+                    ran_for=commands_journal.RanFor(commit_option=option.name),
+                ),
                 about=f"Commit option {option.name}",
                 stop_at=(commands_running.FAILED, commands_running.NOT_RUN),
             )
@@ -3579,6 +3637,7 @@ class TelegramChannel:
             )
             return
 
+        committed, pushed = self._clock(), False
         # Said out loud, not only by editing the card. A toast disappears and an
         # edit two screens up is easy to scroll past; the one thing somebody
         # needs to leave with is that it happened, and what it is called.
@@ -3601,13 +3660,33 @@ class TelegramChannel:
                 # which is the difference between "tap it again" and "somebody
                 # else moved the branch, go to a desk".
                 done += ["", f"\U0001f6ab but the push failed: {html.escape(str(refused))}"]
+                if command := getattr(refused, "command", None):
+                    done.append(f"<pre>{html.escape(command)}</pre>")
                 outcome = f"\u2705 COMMITTED {sha} \u2014 not pushed"
             else:
+                pushed = True
                 done[0] += f"\n\U0001f680 <b>Pushed</b> to <code>{html.escape(where)}</code>"
                 outcome = f"\U0001f680 PUSHED {sha}"
         else:
             await self._dismiss(query_id, f"Committed {sha}")
 
+        if self._database is not None:
+            self._detach(
+                asyncio.to_thread(
+                    partial(
+                        commits_journal.record,
+                        self._database,
+                        at=committed,
+                        project=proposal.project,
+                        work=work_of(branch, proposal.project),
+                        repository=proposal.path,
+                        branch=branch,
+                        revision=sha,
+                        pushed=pushed,
+                    )
+                ),
+                f"keep commit {sha}",
+            )
         await self._say("\n".join(done), here or "", thread_id)
         await self._settle_commit(proposal, outcome, user_id, here, message_id)
 
@@ -4721,7 +4800,21 @@ class TelegramChannel:
                 delivery=delivery,
                 project_commands={**found.commands, **(command_lines or {})},
                 project_not_run=found.commands_not_run,
-                runner=_Running(self, found.path, chat_id, thread_id, found.name, status),
+                runner=_Running(
+                    self,
+                    found.path,
+                    chat_id,
+                    thread_id,
+                    found.name,
+                    status,
+                    ran_for=commands_journal.RanFor(
+                        transition=name,
+                        workflow_run=counted.run if counted else "",
+                        step=counted.step if counted else "",
+                        phase=counted.phase if counted else None,
+                        round=number if counted else None,
+                    ),
+                ),
                 round_number=number,
                 expected=expected,
                 previous=previous,

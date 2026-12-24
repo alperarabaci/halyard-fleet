@@ -43,3 +43,21 @@ def current(path: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() or None if done.returncode == 0 else None
+
+
+def work_of(branch: str | None, project: str) -> str | None:
+    """The piece of work a branch is for, as everything Halyard keeps names it:
+    the work item the branch names — `alpha-engine#361` — or the branch itself
+    when its name has no number.
+
+    None on a detached head, where there is nothing to count against.
+    """
+    if not branch:
+        return None
+    number = number_of(branch)
+    return f"{project}#{number}" if number is not None else branch
+
+
+def work_at(path: Path, project: str) -> str | None:
+    """The piece of work the branch checked out at `path` is for."""
+    return work_of(current(path), project)
