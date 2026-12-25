@@ -121,7 +121,8 @@ to report the two as they are written.
 **Cloud** gets what Fleet sends, and only that. Fleet's database is its own: its tables change with
 Fleet and are not an interface, so Cloud does not open them. The records Fleet will send are not
 fixed yet. Until they are, Cloud is written against the kinds of record listed in its outline, with
-the shape behind a boundary that can change.
+the shape behind a boundary that can change. How they are sent is settled, and is the same for
+Beacon: [how records arrive](halyard-cloud.md#how-records-arrive).
 
 Both can count on these, because Fleet already works this way:
 
