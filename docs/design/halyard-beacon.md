@@ -1,8 +1,10 @@
 # Halyard Beacon — design outline
 
 **Status:** [Beacon](https://github.com/halyard-fleet/halyard-beacon) exists. It records on the
-server and sends nothing yet. This page began as the outline it was built from, and stays for what
-touches the other two parts; for how Beacon works, its own documentation is the one to read.
+server. Sending is built to what is settled under [Sending to Cloud](#sending-to-cloud), and stays
+off until an install gives it Cloud's address. This page began as the outline Beacon was built
+from, and stays for what touches the other two parts; for how Beacon works, its own documentation
+is the one to read.
 
 ## What it is
 
@@ -36,7 +38,11 @@ Beacon is for projects deployed as containers.
 - Read a container's environment, its logs or its files.
 - Listen. It opens no port; every connection is one it makes.
 - Stand in the way. If Beacon is down, deployments go on exactly as before. Only the record has a
-  gap, and the gap is visible.
+  gap, and the gap is visible. Failing to send does not turn Beacon unhealthy either: a check at
+  the end of somebody's deployment must not fail because a token ran out.
+- Judge. `deployed` says that a service started running another version, not that the deployment
+  went well. Beacon waits for nothing to settle and calls nothing a rollback: a version that comes
+  back is one more `deployed`. Whether a deployment succeeded is Cloud's reading of what followed.
 
 ## The project does not adapt to it
 
@@ -69,12 +75,14 @@ short:
 
 | Record | Says |
 |---|---|
-| `running` | what is on the server now, for each service: its version, state, health, and since when |
+| `running` | what is on the server now, for each service: its version, state, health, and since when; and how often Beacon reports, in `report_every` |
 | `deployed` | a service started running another version, and in `before` the one it ran until then |
 | `recreated` | a service got a new container on the version it already ran |
 | `exited`, `restarted`, `unhealthy`, `healthy` | what a container did, and the exit code where there is one |
 | `gap` | Beacon was not watching, from one time to another |
+| `lost` | Beacon dropped records it could not send: how many, and from when to when |
 
+- Every record says the version of the format it was written in, in `v`.
 - Every record has an `id` of its own, so sending one twice is harmless, and the `server`, its
   `environment` and the id of the `beacon` that wrote it: a server that is renamed is still the same
   one.
@@ -84,6 +92,25 @@ short:
 - `inferred` marks what Beacon worked out after being away: its time is when Beacon noticed.
 
 None of them holds text from inside a container.
+
+## Leaving part of a server out
+
+A server often runs more than the projects Beacon is there for, and what else runs on it is nobody
+else's business. `beacon.yaml` says it one of two ways: `leave_out` lists what is not reported,
+`report_only` lists the only things that are. A name is a Compose project, or one service as
+`project/service`, written exactly.
+
+- **It is applied in the filter.** What is left out is in neither of the filter's answers, so
+  Beacon cannot ask about it and no record has it, in any field.
+- **A name that matches nothing leaves nothing out.** Where a mistake has to hide rather than
+  show, `report_only` is the one to write.
+- **`running` says that something is left out, and never what:** `leaves_out`. It says that the
+  file has such a setting, not that something is hidden right now, so it does not show when a
+  hidden project comes and goes.
+- **A service that stops appearing while it is set may have been left out, not removed.** Beacon
+  writes no closing record in either case.
+- **Changing the setting is not a deployment.** It comes with a `gap`, and what comes into view is
+  taken in as on a first look at a server, with no `deployed`.
 
 ## Reaching the container runtime without reaching secrets
 
@@ -174,14 +201,56 @@ the machine. That is a property of the server, not something Beacon can ask for.
 
 ## Sending to Cloud
 
-- Outward only, over an encrypted connection, with a token that can do one thing: write this
-  server's Beacon records.
-- Cloud out of reach is normal, not an error. Records wait on disk and go in order when it is back.
-- Cloud need not have a public address. Where it has none, the two need a path between them — a
-  private network, or a place both can reach. Which is open; what is not open is that Beacon does
-  not start listening to make it easier.
+Cloud's side of this, with the request and the answer written out, is in
+[Cloud's outline](halyard-cloud.md#how-records-arrive).
+
+- **The install that has to work is an address and a token.** An https address with a name, and a
+  token in a file that can do one thing: write this server's Beacon records. A tunnel, a fixed IP
+  and a certificate authority of one's own are choices of an install, never requirements.
+- **Outward only, and https only.** Beacon verifies the certificate itself, against the system's
+  authorities or, where a CA file is given, against that one alone. Whatever carries the bytes
+  sees the name of the server they are for, and nothing else.
+- **Cloud says who Beacon is.** It gives each sender an identity, as part of its token, which is
+  written `identity.secret`. Requests and answers carry it. Beacon forgets the lines it sent on
+  three things together:
+  status 200, its own identity in the answer, and a count equal to the lines it sent. Anything
+  else means nothing was kept, and the same lines go again: a page from something in between, or
+  a redirect, which is never followed. The `beacon` id in each record is another thing. Beacon
+  makes that one for itself, and it changes when a Beacon has lost its memory and started again.
+- **Waiting has a ceiling.** Thirty seconds for a request, five seconds to five minutes between
+  attempts after a failure, an hour at most when Cloud asks for a wait, and no more than 4 KiB
+  read of an answer.
+- **Cloud out of reach is normal, not an error.** Records wait on disk and go in order when it is
+  back. A sending problem shows in Beacon's own check and, as a silent Beacon, in Cloud.
+- **The token is read from its file on every send**, so replacing it needs no restart. A password
+  for a proxy comes from a file too, and never from the environment.
+
+### The way out
+
+Beacon's own container has no network, with sending as without. It reaches one more small piece
+over a Unix socket. That piece passes a connection to one host and port, the one in the install,
+and refuses every other. So no piece holds two things:
+
+| | The Docker socket | The records | A network |
+|---|---|---|---|
+| the filter | yes | no | none |
+| Beacon | no | yes | none |
+| the way out | no | no | one |
+
+- **The path is the installer's.** Cloud need not have a public address. A company's proxy or a
+  tunnel goes *behind* the way out and not in its place, so "one address" stays Beacon's to hold,
+  whatever the thing behind it would pass. Beacon knows an address, and nothing of how it is
+  reached.
+- **An install can have the kernel hold the way out as well,** by putting it on a network of its
+  own with the proxy or tunnel as its only neighbour. A network marked `internal` is not enough
+  for that: its bridge still has an address on the host, and through it every port the host
+  listens on. Docker's gateway mode `isolated` takes that address away, from Engine 28 on; on an
+  older engine Beacon refuses this form and says why. The default install is the same on every
+  version.
+- **Beacon does not start listening** to make any of this easier.
 
 ## Open
 
 - Whether C is added beside A.
-- The path to a Cloud that has no public address.
+- The network forms above were measured on one engine, in a desktop's virtual machine. A Linux
+  server has not been measured yet.

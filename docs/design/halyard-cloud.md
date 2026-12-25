@@ -65,10 +65,18 @@ Work that names no work item is kept and shown as unattached. Cloud does not gue
 
 **Beacon** sends what runs on a server, each deployment, and what happened after it.
 
+- It gives no verdict. `deployed` says that a service started running another version; whether
+  that went well is read here, from what followed.
+- A server's Beacon can be told to leave part of the server out. Its `running` record then says
+  `leaves_out`, and never what. A service that stops appearing there may have been left out, not
+  removed.
+
 **Cloud reads the forge itself**, with a token that can only read: the task, its labels and when
-each was added or removed, its merge requests, the commits between two revisions, and the header of
-each post-mortem in the repository. That history of a label is what turns it from a mark on a task
-into a point in time.
+each was added or removed, its merge requests, and the header of each post-mortem in the
+repository. That history of a label is what turns it from a mark on a task into a point in time.
+
+**Cloud keeps a clone of each repository** and reads the commits between two revisions there. It
+is fetched with access that can only read.
 
 ## Which project a version is
 
@@ -91,13 +99,99 @@ four fields is Cloud's:
 
 ## One direction
 
-Fleet and Beacon know an address and a token, and nothing else about Cloud. They say what they
-know; what is made of it is not their concern. Cloud knows both of them.
+Fleet and Beacon know an address, a token and the identity Cloud gave them, and nothing else about
+Cloud. They say what they know; what is made of it is not their concern. Cloud knows both of them.
 
 - Fleet works whole without Cloud. Sending is off unless it is set.
 - A record has an id of its own, so one sent twice is one record.
 - A sender that cannot reach Cloud keeps its records and sends them later, in order. Nothing in
   Fleet waits on Cloud: an approval is never held open for it.
+
+## How records arrive
+
+One convention for both senders. It was settled for Beacon first, after a security review of a
+server that sends, and Fleet follows the same one.
+
+- **A sender posts its lines, oldest first, to one https address,** with a token that can do one
+  thing: write that sender's records. Every step is given the least it can work with.
+- **Cloud says who a sender is.** It gives each one an identity, and every request and answer
+  carries it. The identity is part of the token, written `identity.secret`: an install is given
+  one thing, and a sender is never asked who it is apart from what proves it. Cloud keeps a
+  digest of the secret and not the secret, so nothing it holds can be used to send.
+- **The answer says whose lines they were and how many of them Cloud now holds:** new ones, ones
+  it already had, and ones it set aside as unreadable. A sender forgets what it sent only on
+  status 200 with its own identity and that count. A redirect, a page from something in between or
+  any other answer means nothing was kept, and the same lines come again.
+- **A record is known by its sender and its `id` together.** A sender passes the id it used, and
+  Cloud knows who sent it, so the two are unique and no sender can write over another's. Keeping
+  a record once is Cloud's; a sender may repeat itself freely.
+- **A record that changes replaces itself, and only forwards.** Most records are events and never
+  change. A few are a state that moves, such as the last time an agent was seen on a work item,
+  and come again under the same id. Cloud takes the one with the later time and leaves an older
+  one that arrives after it unwritten.
+- **Cloud keeps its side small.** It asks a sender to wait for an hour at most, and its answer
+  fits in 4 KiB. A sender waits no longer and reads no more.
+- **The part that receives is a piece of its own.** It can only add to the log of what arrived,
+  and it treats what arrives as untrusted: a sender may be a server on the public internet, and
+  the machine Cloud runs on holds more than Cloud.
+- **A sender that falls silent is shown.** Neither sender treats failing to send as a failure of
+  its own — Beacon stays healthy, Fleet goes on working — so Cloud is the only place where the
+  silence can be seen. A Beacon says how often it reports, in `report_every`, so Cloud knows how
+  long a silence is too long. One that had to drop records it could not send says so in a `lost`
+  record, so that the hole is not read as a quiet week.
+- **The path is the installer's.** Cloud need not have a public address. A tunnel or a private
+  network between the two is set up outside Halyard, and neither side knows it is there. Senders
+  verify Cloud's certificate themselves. Whatever ends TLS in front of Cloud — a reverse proxy, a
+  tunnel's edge — sees the token and the records, and so is part of what is trusted.
+
+### The request and the answer
+
+```
+POST /v1/records
+Authorization: Bearer <identity>.<secret>
+Content-Type: application/x-ndjson
+
+{"id":"…","kind":"deployed", …}
+{"id":"…","kind":"running", …}
+```
+
+One JSON object a line, 1 MiB a request at most. A request with no lines is a check: it answers as
+below with `"kept": 0`, and writes nothing.
+
+| Cloud answers | It means | The sender |
+|---|---|---|
+| `200` with `{"sender": "<identity>", "kept": <lines>}` | kept, when `sender` is its own identity and `kept` equals the lines it sent | forgets those lines |
+| `429` or `503` with `Retry-After: <seconds>` | wait | waits that long, an hour at most |
+| `401` with `WWW-Authenticate: Bearer error="invalid_token"` | the token is refused | keeps its records, tries slowly, and says so in its own check |
+| anything else | nothing was kept | sends the same lines again later |
+
+- **A line Cloud cannot read does not stop the rest.** It is kept as it came, and counted. A field
+  or a kind Cloud does not know is kept, not refused.
+- **Order of arrival is not order in time.** A sender back after a week sends a week at once.
+  Cloud orders by each record's own time.
+- **`/v1/` is the version of this convention.** The version of a record's format is in the record
+  itself, in `v`, so that a line in the log can still be read after the format has moved.
+- **An identity uses letters, digits, `-` and `_`, 64 at most.** A secret has no spaces and is 512
+  at most.
+- **A token that is replaced keeps its identity.** Where a sender is given a new identity instead,
+  lines whose answer was lost come again under it, and Cloud holds them under two senders. A
+  Beacon's records still say which Beacon wrote them, in `beacon`.
+
+## What Cloud keeps
+
+Two things, in PostgreSQL:
+
+- **Everything it received, as it came.** A log that is only ever added to: the line, who sent it
+  and when it arrived. A line that came twice may be in it twice.
+- **What it reads from.** One row for each sender and record id, built from the log and holding
+  the latest state of each record. Every question below is asked of this one.
+
+The second can always be built again from the first. Lines that should never have arrived — a
+sender gone wrong, a token in the wrong hands — are dealt with by building it again without them,
+and a backup covers the rest. The log grows, and is trimmed when that starts to matter.
+
+What Cloud holds is who worked on what and how it went. It is protected in proportion to that,
+and the line is drawn there.
 
 ## What does not travel
 
@@ -106,14 +200,17 @@ Times, outcomes, counts, ids, and the names of things: a step, an inspection, a 
 Not conversation text, diffs, file contents, command lines, working directories or anything from a
 configuration file. Fleet does hold some of that on its own machine — the command an approval was
 about, the text a kept inspection read — and it stays there. Of a post-mortem, Cloud
-takes the header and where the file is; not the body.
+takes the header and where the file is; not the body. The clone Cloud keeps is read for its
+commits. It needs none of the files' contents, and can be made without them.
 
 ## What Fleet has to gain first
 
 Fleet records most of the above today, beside its audit log: since 2026-12-24 also its commits, how
 each command ended, who was on a work item and what its own turns were for. What it lacks:
 
-- **Nothing says which Fleet a record is from.** Each machine has its own database.
+- **Nothing in Fleet's records says which Fleet they are from**, and each machine has its own
+  database. Once Fleet sends, the identity in its token says it, so Fleet needs no name of its
+  own for this.
 - **A project is a local name.** Where it lives on its forge is read when needed and not kept, and
   Cloud needs it to find the task.
 - **There is no way out.** `halyard export` is a whole backup, secrets included, and not a feed.
@@ -176,20 +273,23 @@ Fleet's. One that cannot be completed is left out.
 
 - One Cloud for one team, on a machine they already run. It needs no public address as long as its
   senders can reach it.
-- It starts as a private project. What it shows is shaped by one team's labels and one team's way
-  of working, and that has to settle before it is general.
+- It is open source, as Fleet and Beacon are. Nothing that protects an install rests on the code
+  being closed: that is the token, the least access for each piece, and the path to it.
+- It runs in containers, its database and its own pieces alike, and one command brings all of it
+  up: whatever the database needs first, then the server. Fleet is not run that way because it
+  works through a developer's terminal and applications. Cloud does nothing of the kind.
 - GitLab first. The forge sits behind a contract, as it does in Fleet, so that another is a module
   and not a rewrite.
 
 ## Open
 
-- How records arrive, and what Cloud keeps them in.
-- History: how much of what Fleet already holds is sent when sending is first turned on.
-- Where Cloud gets the commits between two revisions: from the forge, or from a clone it keeps.
+- Whether a record may set anything off outside Cloud: a task closed, a message sent.
+- History. It is not part of the first version. When it is brought in, the forge comes first:
+  the tasks that carry the labels this is about, such as rework or a post-mortem. What Fleet held
+  before it started sending is a later question.
 - How close together services must change to be read as one deployment.
 - What Cloud shows first, and where: a screen, a report, a message on the phone.
 - The agents' own tokens. Fleet reads what its own turns cost and not what the working agents
   spend, so the cost of a work item is partial until it does.
 - Whether an inspection's finding may travel. It is the most useful thing for improving an
   inspection, and it is prose about somebody's code.
-- How a Beacon on a public server reaches a Cloud that has no public address.
